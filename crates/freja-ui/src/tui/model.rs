@@ -108,16 +108,30 @@ pub enum FocusPane {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EditorTarget {
-    Interactive,
+    Interactive(TransactionId),
     Repeat(TransactionId),
+}
+
+/// A draft and its immutable destination are opened and closed together.
+#[derive(Debug)]
+pub(super) struct ActiveEditor {
+    target: EditorTarget,
+    draft: RequestEditor,
+}
+
+/// A workspace cannot retain a completed result while another attempt is in flight.
+#[derive(Debug, Clone)]
+pub(super) enum RepeatState {
+    Ready,
+    InFlight,
+    Completed(RepeatResult),
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct RepeatWorkspace {
     pub(super) source: InterceptContext,
     pub(super) request: HttpRequestSnapshot,
-    pub(super) latest_result: Option<RepeatResult>,
-    pub(super) in_flight: bool,
+    pub(super) state: RepeatState,
 }
 
 /// Protocol-level unit represented by one Flows row.
@@ -254,8 +268,7 @@ pub struct TuiModel {
     pub(super) selected_side: SelectedSide,
     pub(super) focus: FocusPane,
     pub(super) expanded_pane: Option<FocusPane>,
-    pub(super) editor: Option<RequestEditor>,
-    pub(super) editor_target: Option<EditorTarget>,
+    pub(super) editor: Option<ActiveEditor>,
     pub(super) repeat_workspaces: Vec<RepeatWorkspace>,
     pub(super) repeat_selected: usize,
     repeat_return_page: TuiPage,
@@ -307,7 +320,6 @@ impl TuiModel {
             focus: FocusPane::Flows,
             expanded_pane: None,
             editor: None,
-            editor_target: None,
             repeat_workspaces: Vec::new(),
             repeat_selected: 0,
             repeat_return_page: TuiPage::Traffic,
@@ -733,9 +745,23 @@ impl TuiModel {
         &mut self,
         request: &InterceptRequest,
     ) -> Result<(), RequestEditError> {
-        self.editor = Some(RequestEditor::new(&request.request)?);
-        self.editor_target = Some(EditorTarget::Interactive);
+        self.editor = Some(ActiveEditor {
+            target: EditorTarget::Interactive(request.context.transaction_id),
+            draft: RequestEditor::new(&request.request)?,
+        });
         Ok(())
+    }
+
+    pub(super) fn editor(&self) -> Option<&RequestEditor> {
+        self.editor.as_ref().map(|editor| &editor.draft)
+    }
+
+    pub(super) fn editor_mut(&mut self) -> Option<&mut RequestEditor> {
+        self.editor.as_mut().map(|editor| &mut editor.draft)
+    }
+
+    pub(super) fn editor_target(&self) -> Option<EditorTarget> {
+        self.editor.as_ref().map(|editor| editor.target)
     }
 
     pub(super) fn create_repeat_workspace(&mut self, request: &InterceptRequest) -> bool {
@@ -772,8 +798,7 @@ impl TuiModel {
         self.repeat_workspaces.push(RepeatWorkspace {
             source: request.context,
             request: request.request.clone(),
-            latest_result: None,
-            in_flight: false,
+            state: RepeatState::Ready,
         });
         self.repeat_selected = self.repeat_workspaces.len().saturating_sub(1);
         self.show_repeat();
@@ -784,8 +809,10 @@ impl TuiModel {
         let Some(workspace) = self.repeat_workspaces.get(self.repeat_selected) else {
             return Ok(());
         };
-        self.editor = Some(RequestEditor::new(&workspace.request)?);
-        self.editor_target = Some(EditorTarget::Repeat(workspace.source.transaction_id));
+        self.editor = Some(ActiveEditor {
+            target: EditorTarget::Repeat(workspace.source.transaction_id),
+            draft: RequestEditor::new(&workspace.request)?,
+        });
         Ok(())
     }
 
@@ -809,7 +836,7 @@ impl TuiModel {
     pub(super) fn selected_repeat_request(&self) -> Option<RepeatRequest> {
         self.repeat_workspaces
             .get(self.repeat_selected)
-            .filter(|workspace| !workspace.in_flight)
+            .filter(|workspace| !matches!(workspace.state, RepeatState::InFlight))
             .map(|workspace| RepeatRequest {
                 source: workspace.source,
                 request: workspace.request.clone(),
@@ -818,8 +845,7 @@ impl TuiModel {
 
     pub(super) fn mark_selected_repeat_in_flight(&mut self) {
         if let Some(workspace) = self.repeat_workspaces.get_mut(self.repeat_selected) {
-            workspace.in_flight = true;
-            workspace.latest_result = None;
+            workspace.state = RepeatState::InFlight;
         }
     }
 
@@ -831,15 +857,14 @@ impl TuiModel {
         else {
             return;
         };
-        workspace.in_flight = false;
-        workspace.latest_result = Some(result);
+        workspace.state = RepeatState::Completed(result);
     }
 
     pub(super) fn delete_selected_repeat(&mut self) -> bool {
         if self
             .repeat_workspaces
             .get(self.repeat_selected)
-            .is_none_or(|workspace| workspace.in_flight)
+            .is_none_or(|workspace| matches!(workspace.state, RepeatState::InFlight))
         {
             return false;
         }
@@ -880,12 +905,11 @@ impl TuiModel {
 
     pub(super) fn repeat_response_side(&self) -> Option<SideSnapshot> {
         let workspace = self.selected_repeat_workspace()?;
-        match workspace
-            .latest_result
-            .as_ref()
-            .map(|result| &result.outcome)
-        {
-            Some(RepeatOutcome::Response(response)) => Some(SideSnapshot {
+        match &workspace.state {
+            RepeatState::Completed(RepeatResult {
+                outcome: RepeatOutcome::Response(response),
+                ..
+            }) => Some(SideSnapshot {
                 start_line: Some(response_start_line(
                     &format!("{:?}", response.version),
                     response.status.as_u16(),
@@ -903,19 +927,22 @@ impl TuiModel {
                     "repeat results contain semantic responses only".to_owned(),
                 ),
             }),
-            Some(RepeatOutcome::Failed(category)) => Some(SideSnapshot {
+            RepeatState::Completed(RepeatResult {
+                outcome: RepeatOutcome::Failed(category),
+                ..
+            }) => Some(SideSnapshot {
                 start_line: Some(format!("Repeat failed: {category}")),
                 wire: WireState::Unavailable(
                     "repeat attempt did not produce an HTTP response".to_owned(),
                 ),
                 ..SideSnapshot::default()
             }),
-            None if workspace.in_flight => Some(SideSnapshot {
+            RepeatState::InFlight => Some(SideSnapshot {
                 start_line: Some("Repeat request in flight".to_owned()),
                 wire: WireState::Unavailable("repeat attempt has not completed".to_owned()),
                 ..SideSnapshot::default()
             }),
-            None => Some(SideSnapshot {
+            RepeatState::Ready => Some(SideSnapshot {
                 start_line: Some("Not sent yet".to_owned()),
                 wire: WireState::Unavailable("repeat attempt has not been sent".to_owned()),
                 ..SideSnapshot::default()
@@ -931,8 +958,17 @@ impl TuiModel {
         self.input_notice = None;
     }
 
-    pub(super) fn apply_edited_request(&mut self, headers: Vec<(String, Vec<u8>)>, body: Vec<u8>) {
-        let Some(row) = self.rows.get_mut(self.selected) else {
+    pub(super) fn apply_edited_request(
+        &mut self,
+        transaction_id: TransactionId,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    ) {
+        let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.transaction_id == Some(transaction_id))
+        else {
             return;
         };
         row.request.headers = headers;

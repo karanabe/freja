@@ -2,7 +2,7 @@
 title: TUIと型付きHook
 description: ratatuiでflowを観測し、automaticまたはinteractive Hookの挙動を理解します。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-06
+updatedAt: 2026-09-15
 tags:
   - TUI
   - Hook
@@ -159,6 +159,8 @@ requestのpause中は次を操作できます。
 Normal modeからは`i`でInsert modeへ入り、arrowまたは`h`/`j`/`k`/`l`で移動し、`s`またはCtrl+Sでvalidateしてsubmitします。Insert modeのEnterは改行を挿入し、Escまたは`jj`でNormal modeへ戻ります。`j`一文字だけ、または`j`の後に別の文字を入力した場合はdraftの文字として残ります。draftを破棄する`q`はNormal modeだけで有効です。Ctrl+Cと`Q`はどちらのmodeでもapplicationを終了します。
 
 同梱editorはtextとして表現できるHTTP/1.1 requestを対象にします。end-to-end headerとUTF-8 bodyを1つの原子的decisionで変更でき、重複headerと複数行bodyにも対応します。method、request target、version、Host、hop-by-hop field、framing headerはread-onlyです。submit時に`httparse`でparseし、型付きmutation planへ変換して設定済みheader/body byte上限を検証した後、proxyが`Content-Length`を再構築します。HTTP/2と非UTF-8 requestは観測できますがtext editorでは開けません。
+
+draftの送信先は、編集を開始したrequestに固定されます。別requestの到着でtrafficの選択行が変わっても送信先は変わりません。元requestがtimeoutまたはcancelされた場合、submit時に期限切れを表示し、変更を送りません。
 
 bounded queue、`limits.paused_flows`、`limits.interception_timeout_ms`により無期限の蓄積を防ぎます。CLIのtimeout動作はfail-closedです。
 

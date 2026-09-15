@@ -2,7 +2,7 @@
 title: TUI and typed hooks
 description: Observe flows in ratatui and understand automatic or interactive hook behavior.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-06
+updatedAt: 2026-09-15
 tags:
   - tui
   - hooks
@@ -245,6 +245,10 @@ headers remain read-only. Submission is parsed with `httparse`, converted to a
 typed mutation plan, and checked against the configured header/body byte limits;
 the proxy then reconstructs `Content-Length`. HTTP/2 and non-UTF-8 requests
 remain observable but cannot be opened in the text editor.
+
+A draft stays bound to the request that opened it, even if another request
+arrives and changes the selected traffic row. If that request times out or is
+cancelled, submitting the draft reports that it expired and sends no changes.
 
 The bounded queue, `limits.paused_flows`, and
 `limits.interception_timeout_ms` prevent indefinite accumulation. The CLI uses

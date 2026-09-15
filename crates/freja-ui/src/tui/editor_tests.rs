@@ -29,7 +29,7 @@ fn repeat_caret_does_not_replace_or_reflow_unedited_characters() {
         let mut model = repeat_editor_model(&body);
         let before = screen(&model, width, height);
         let selected = model.repeat_selected;
-        let editor_target = model.editor_target;
+        let editor_target = model.editor_target();
         let saved_body = model.repeat_workspaces[selected]
             .request
             .body
@@ -71,7 +71,7 @@ fn repeat_caret_does_not_replace_or_reflow_unedited_characters() {
         assert!(before.text.contains("\\x1b[2J-BEGIN"));
         assert!(!before.text.contains('\u{1b}'));
         assert_eq!(model.repeat_selected, selected);
-        assert_eq!(model.editor_target, editor_target);
+        assert_eq!(model.editor_target(), editor_target);
         assert_eq!(
             model.repeat_workspaces[selected]
                 .request
@@ -82,8 +82,7 @@ fn repeat_caret_does_not_replace_or_reflow_unedited_characters() {
         );
         assert_eq!(
             model
-                .editor
-                .as_ref()
+                .editor()
                 .and_then(|editor| editor.submission().ok())
                 .map(|submission| submission.body),
             Some(body.as_bytes().to_vec())

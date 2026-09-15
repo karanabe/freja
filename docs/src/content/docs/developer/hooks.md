@@ -2,7 +2,7 @@
 title: Typed hook design
 description: Hook stages, mutation contracts, interactive flow state, and extension rules.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-09-15
 tags:
   - hooks
   - architecture
@@ -83,6 +83,14 @@ CancelModification. `ModifyRequest` combines a `HeadMutationPlan` and
 `BodyMutationPlan` so the TUI can submit one atomic edit; granular variants
 remain available to embedders.
 
+The active editor owns both its draft and an `EditorTarget` containing the
+original `TransactionId`. New arrivals may move the traffic selection, but
+submitting the draft addresses only that transaction. If it expired, submission
+reports the expiry and sends no decision to another flow. The UI discards
+expired oneshot responders, including snapshots that expired in the channel;
+each interception drain processes at most the channel capacity before input
+and cleanup run again.
+
 HTTP responses remain visible to the TUI but are never paused. TCP traffic is
 also observe-only at the interactive broker boundary; it does not acquire a
 paused-flow permit or wait for an operator. Registered typed response/TCP hooks
@@ -99,6 +107,12 @@ Repeat execution calls registered request and response hooks but deliberately
 does not call `InteractiveBroker`, preventing recursive pauses. The proxy
 revalidates the edited typed draft and reconstructs routing and framing before
 every attempt.
+
+Each repeat workspace has one `RepeatState`: `Ready`, `InFlight`, or
+`Completed(RepeatResult)`. A successful queue submission enters `InFlight` and
+clears the prior result; completion supplies the only retained result. Queue
+failure leaves the current state intact, and an in-flight workspace cannot be
+sent again or deleted.
 
 ## Extension policy
 

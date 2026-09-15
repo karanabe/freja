@@ -6,8 +6,9 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use tokio::sync::mpsc;
 
 use super::{
-    EVENT_POLL_INTERVAL, FocusPane, TuiError, TuiModel, TuiPage, editor::EditorMode,
-    model::EditorTarget,
+    EVENT_POLL_INTERVAL, FocusPane, TuiError, TuiModel, TuiPage,
+    editor::EditorMode,
+    model::{EditorTarget, RepeatState},
 };
 
 const PAGE_SCROLL_ROWS: u16 = 10;
@@ -269,11 +270,7 @@ fn handle_editor_key(
         submit_editor(model, pending, repeat_sender);
         return;
     }
-    let Some(mode) = model
-        .editor
-        .as_ref()
-        .map(super::editor::RequestEditor::mode)
-    else {
+    let Some(mode) = model.editor().map(super::editor::RequestEditor::mode) else {
         return;
     };
     match mode {
@@ -291,11 +288,10 @@ fn handle_editor_normal_key(
     match key.code {
         KeyCode::Char('q') => {
             model.editor = None;
-            model.editor_target = None;
         }
         KeyCode::Char('s') => submit_editor(model, pending, repeat_sender),
         KeyCode::Char('i') => {
-            if let Some(editor) = model.editor.as_mut() {
+            if let Some(editor) = model.editor_mut() {
                 editor.enter_insert_mode();
             }
         }
@@ -322,7 +318,7 @@ fn handle_editor_normal_key(
 }
 
 fn handle_editor_insert_key(key: KeyEvent, model: &mut TuiModel) {
-    let Some(editor) = model.editor.as_mut() else {
+    let Some(editor) = model.editor_mut() else {
         return;
     };
     match key.code {
@@ -349,7 +345,7 @@ fn handle_editor_insert_key(key: KeyEvent, model: &mut TuiModel) {
 }
 
 fn with_editor(model: &mut TuiModel, action: impl FnOnce(&mut super::editor::RequestEditor)) {
-    if let Some(editor) = model.editor.as_mut() {
+    if let Some(editor) = model.editor_mut() {
         action(editor);
     }
 }
@@ -370,7 +366,7 @@ fn open_request_editor(
     };
     match model.open_request_editor(request) {
         Ok(()) if insert_mode => {
-            if let Some(editor) = model.editor.as_mut() {
+            if let Some(editor) = model.editor_mut() {
                 editor.enter_insert_mode();
             }
         }
@@ -384,24 +380,22 @@ fn submit_editor(
     pending: &mut VecDeque<InterceptRequest>,
     repeat_sender: Option<&mpsc::Sender<RepeatRequest>>,
 ) {
-    let submission = match model
-        .editor
-        .as_ref()
-        .map(super::editor::RequestEditor::submission)
-    {
+    let submission = match model.editor().map(super::editor::RequestEditor::submission) {
         Some(Ok(submission)) => submission,
         Some(Err(error)) => {
-            if let Some(editor) = model.editor.as_mut() {
+            if let Some(editor) = model.editor_mut() {
                 editor.set_error(&error);
             }
             return;
         }
         None => return,
     };
-    match model.editor_target {
-        Some(EditorTarget::Interactive) => {
-            if respond_selected(model, pending, submission.decision) {
-                model.apply_edited_request(submission.headers, submission.body);
+    match model.editor_target() {
+        Some(EditorTarget::Interactive(transaction_id)) => {
+            if respond_to_transaction(pending, transaction_id, submission.decision) {
+                model.apply_edited_request(transaction_id, submission.headers, submission.body);
+            } else {
+                model.set_input_notice("edited request expired; changes were not sent".to_owned());
             }
         }
         Some(EditorTarget::Repeat(source_transaction_id)) => {
@@ -415,7 +409,6 @@ fn submit_editor(
         None => {}
     }
     model.editor = None;
-    model.editor_target = None;
 }
 
 fn create_repeat_workspace(
@@ -457,7 +450,7 @@ fn create_repeat_workspace(
 fn open_repeat_editor(model: &mut TuiModel, insert_mode: bool) {
     match model.open_repeat_editor() {
         Ok(()) if insert_mode => {
-            if let Some(editor) = model.editor.as_mut() {
+            if let Some(editor) = model.editor_mut() {
                 editor.enter_insert_mode();
             }
         }
@@ -494,6 +487,14 @@ fn respond_selected(
     let Some(transaction_id) = model.selected_transaction_id() else {
         return false;
     };
+    respond_to_transaction(pending, transaction_id, decision)
+}
+
+fn respond_to_transaction(
+    pending: &mut VecDeque<InterceptRequest>,
+    transaction_id: TransactionId,
+    decision: InteractiveDecision,
+) -> bool {
     let Some(index) = pending
         .iter()
         .position(|request| request.context.transaction_id == transaction_id)
@@ -511,13 +512,20 @@ pub(super) fn drain_intercepts(
     pending: &mut VecDeque<InterceptRequest>,
     model: &mut TuiModel,
 ) {
+    // Timeout/cancellation releases the broker permit and closes its receiver.
+    // Reclaim the corresponding snapshot even after the producer disconnects.
+    pending.retain(|request| !request.response.is_closed());
     let Some(active) = receiver.as_mut() else {
         return;
     };
     let mut disconnected = false;
-    loop {
+    // Limit each drain so producers cannot starve terminal input or cleanup.
+    for _ in 0..active.max_capacity() {
         match active.try_recv() {
             Ok(request) => {
+                if request.response.is_closed() {
+                    continue;
+                }
                 model.apply_intercept_request(&request);
                 pending.push_back(request);
             }
@@ -564,7 +572,7 @@ pub(super) fn paused_transactions(pending: &VecDeque<InterceptRequest>) -> Vec<T
 }
 
 pub(super) fn editor_status(model: &TuiModel, pending: &VecDeque<InterceptRequest>) -> String {
-    if let Some(editor) = model.editor.as_ref() {
+    if let Some(editor) = model.editor() {
         return editor.status().to_owned();
     }
     if let Some(notice) = model.input_notice.as_ref() {
@@ -574,13 +582,12 @@ pub(super) fn editor_status(model: &TuiModel, pending: &VecDeque<InterceptReques
         return model.selected_repeat_workspace().map_or_else(
             || "no repeat workspaces".to_owned(),
             |workspace| {
-                if workspace.in_flight {
-                    "repeat request in flight".to_owned()
-                } else if workspace.latest_result.is_some() {
-                    "repeat result ready".to_owned()
-                } else {
-                    "repeat draft ready".to_owned()
+                match workspace.state {
+                    RepeatState::InFlight => "repeat request in flight",
+                    RepeatState::Completed(_) => "repeat result ready",
+                    RepeatState::Ready => "repeat draft ready",
                 }
+                .to_owned()
             },
         );
     }
@@ -766,26 +773,14 @@ mod tests {
             &mut model,
             &mut pending,
         ));
-        let lines_before = model
-            .editor
-            .as_ref()
-            .unwrap()
-            .document()
-            .matches('\n')
-            .count();
+        let lines_before = model.editor().unwrap().document().matches('\n').count();
         assert!(!handle_key(
             key(KeyCode::Enter, KeyModifiers::NONE),
             &mut model,
             &mut pending,
         ));
         assert_eq!(
-            model
-                .editor
-                .as_ref()
-                .unwrap()
-                .document()
-                .matches('\n')
-                .count(),
+            model.editor().unwrap().document().matches('\n').count(),
             lines_before + 1
         );
 
@@ -817,7 +812,7 @@ mod tests {
             &mut model,
             &mut pending,
         ));
-        let before = model.editor.as_ref().unwrap().document();
+        let before = model.editor().unwrap().document();
 
         for character in ['j', 'j'] {
             assert!(!handle_key(
@@ -828,7 +823,7 @@ mod tests {
         }
 
         {
-            let editor = model.editor.as_ref().unwrap();
+            let editor = model.editor().unwrap();
             assert_eq!(editor.mode(), EditorMode::Normal);
             assert_eq!(editor.document(), before);
             assert!(editor.status().starts_with("NORMAL"));
@@ -842,7 +837,7 @@ mod tests {
             ));
         }
 
-        let editor = model.editor.as_ref().unwrap();
+        let editor = model.editor().unwrap();
         assert_eq!(editor.mode(), EditorMode::Insert);
         assert_eq!(editor.document(), before.replacen("old", "jxold", 1));
         assert!(response.try_recv().is_err());
@@ -865,6 +860,110 @@ mod tests {
         assert!(model.editor.is_none());
         assert!(pending.is_empty());
         assert_eq!(response.try_recv().unwrap(), InteractiveDecision::Continue);
+    }
+
+    #[test]
+    fn editor_submission_stays_with_its_transaction_when_another_request_arrives() {
+        let (mut model, mut pending, mut original_response) = paused_request();
+        let original_id = pending[0].context.transaction_id;
+        for character in ['i', 'X'] {
+            handle_key(
+                key(KeyCode::Char(character), KeyModifiers::NONE),
+                &mut model,
+                &mut pending,
+            );
+        }
+        let (_, mut incoming, mut incoming_response) = paused_request();
+        let incoming_request = incoming.pop_front().unwrap();
+        let incoming_id = incoming_request.context.transaction_id;
+        model.apply_intercept_request(&incoming_request);
+        pending.push_back(incoming_request);
+        assert_eq!(model.selected_transaction_id(), Some(incoming_id));
+
+        handle_key(
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &mut model,
+            &mut pending,
+        );
+
+        assert!(matches!(
+            original_response.try_recv(),
+            Ok(InteractiveDecision::ModifyRequest(_))
+        ));
+        assert!(matches!(
+            incoming_response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].context.transaction_id, incoming_id);
+        let original_row = model
+            .rows()
+            .iter()
+            .find(|row| row.transaction_id == Some(original_id))
+            .unwrap();
+        let incoming_row = model
+            .rows()
+            .iter()
+            .find(|row| row.transaction_id == Some(incoming_id))
+            .unwrap();
+        assert_eq!(original_row.request.body, b"Xold");
+        assert_eq!(incoming_row.request.body, b"old");
+    }
+
+    #[test]
+    fn expired_editor_submission_does_not_resume_a_new_request() {
+        let (mut model, mut pending, original_response) = paused_request();
+        handle_key(
+            key(KeyCode::Char('e'), KeyModifiers::NONE),
+            &mut model,
+            &mut pending,
+        );
+        drop(original_response);
+        let (_, mut incoming, mut incoming_response) = paused_request();
+        let incoming_request = incoming.pop_front().unwrap();
+        model.apply_intercept_request(&incoming_request);
+        pending.push_back(incoming_request);
+
+        handle_key(
+            key(KeyCode::Char('s'), KeyModifiers::NONE),
+            &mut model,
+            &mut pending,
+        );
+
+        assert!(matches!(
+            incoming_response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(model.editor.is_none());
+        assert!(
+            model
+                .input_notice
+                .as_ref()
+                .is_some_and(|notice| notice.contains("expired"))
+        );
+    }
+
+    #[test]
+    fn draining_intercepts_reclaims_expired_requests_even_without_a_receiver() {
+        let (mut model, mut pending, response) = paused_request();
+        drop(response);
+        super::drain_intercepts(&mut None, &mut pending, &mut model);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn draining_intercepts_skips_requests_that_expired_in_the_channel() {
+        let (mut model, mut pending, live_response) = paused_request();
+        let live_id = pending[0].context.transaction_id;
+        let (_, mut expired, response) = paused_request();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(expired.pop_front().unwrap()).unwrap();
+        drop(response);
+        super::drain_intercepts(&mut Some(receiver), &mut pending, &mut model);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(model.selected_transaction_id(), Some(live_id));
+        assert_eq!(model.rows().len(), 1);
+        drop(live_response);
     }
 
     #[test]
@@ -898,7 +997,10 @@ mod tests {
             command.request.uri,
             Uri::from_static("http://example.test/submit")
         );
-        assert!(model.repeat_workspaces[0].in_flight);
+        assert!(matches!(
+            model.repeat_workspaces[0].state,
+            super::RepeatState::InFlight
+        ));
         let latest_transaction = TransactionId::new();
         model.apply_repeat_result(RepeatResult {
             source_transaction_id: command.source.transaction_id,
@@ -906,14 +1008,10 @@ mod tests {
             transaction_id: latest_transaction,
             outcome: RepeatOutcome::Failed(RepeatFailureCategory::Connect),
         });
-        assert!(!model.repeat_workspaces[0].in_flight);
-        assert_eq!(
-            model.repeat_workspaces[0]
-                .latest_result
-                .as_ref()
-                .map(|result| result.transaction_id),
-            Some(latest_transaction)
-        );
+        assert!(matches!(
+            &model.repeat_workspaces[0].state,
+            super::RepeatState::Completed(result) if result.transaction_id == latest_transaction
+        ));
 
         handle_key_with_repeat(
             key(KeyCode::Char('q'), KeyModifiers::NONE),

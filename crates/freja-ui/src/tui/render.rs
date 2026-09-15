@@ -237,12 +237,10 @@ fn render_repeat(frame: &mut Frame<'_>, model: &TuiModel) {
 
 fn render_repeat_workspaces(frame: &mut Frame<'_>, model: &TuiModel, area: Rect) {
     let items = model.repeat_workspaces.iter().map(|workspace| {
-        let status = if workspace.in_flight {
-            "sending"
-        } else if workspace.latest_result.is_some() {
-            "complete"
-        } else {
-            "ready"
+        let status = match workspace.state {
+            super::model::RepeatState::InFlight => "sending",
+            super::model::RepeatState::Completed(_) => "complete",
+            super::model::RepeatState::Ready => "ready",
         };
         ListItem::new(format!(
             "{status:8} {} {} {}",
@@ -318,7 +316,7 @@ fn render_repeat_side(frame: &mut Frame<'_>, model: &TuiModel, selected: Selecte
 }
 
 fn render_request_editor(frame: &mut Frame<'_>, model: &TuiModel) {
-    let Some(editor) = model.editor.as_ref() else {
+    let Some(editor) = model.editor() else {
         return;
     };
     let area = floating_area(frame.area(), EDITOR_WIDTH_PERCENT, EDITOR_HEIGHT_PERCENT);
