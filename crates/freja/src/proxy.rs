@@ -35,19 +35,30 @@ pub(super) async fn run_proxy_command(path: Option<&Path>) -> AppResult<()> {
         return run_proxy(
             path,
             compiled,
-            Some(PreparedTui { ui, receiver }),
-            Some(tracing_router),
+            Some(PreparedTui {
+                ui,
+                receiver,
+                tracing_router,
+            }),
         )
         .await;
     }
 
     initialize_tracing().context("failed to initialize tracing")?;
-    run_proxy(path, compiled, None, None).await
+    run_proxy(path, compiled, None).await
 }
 
 struct PreparedTui {
     ui: UiPublisher,
     receiver: tokio::sync::mpsc::Receiver<UiEvent>,
+    tracing_router: TuiTracingRouter,
+}
+
+/// The terminal's exit notification, join handle, and tracing route share one lifetime.
+struct RunningTui {
+    exit: tokio::sync::oneshot::Receiver<()>,
+    thread: std::thread::JoinHandle<Result<(), freja_ui::tui::TuiError>>,
+    tracing_router: TuiTracingRouter,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -55,7 +66,6 @@ async fn run_proxy(
     path: Option<&Path>,
     compiled: CompiledConfig,
     tui: Option<PreparedTui>,
-    tracing_router: Option<TuiTracingRouter>,
 ) -> AppResult<()> {
     info!(source = %configuration_description(path), "runtime configuration selected");
     let proxy_limits = proxy_limits(compiled.limits())?;
@@ -95,8 +105,7 @@ async fn run_proxy(
         intercept_receiver = Some(receiver);
     }
     services = attach_tui_services(services, &compiled, tui.as_ref())?;
-    let (repeat_executor, repeat_sender, repeat_result_receiver) =
-        prepare_repeat_services(&compiled, &services, proxy_limits);
+    let repeat = prepare_repeat_services(&compiled, &services, proxy_limits);
     let servers = bind_configured_servers(&compiled, &services, proxy_limits).await?;
     if servers.is_empty() {
         return Err(AppError::msg(
@@ -108,7 +117,17 @@ async fn run_proxy(
 
     let (shutdown, signal) = shutdown_channel();
     let reload_task = spawn_reload_task(path.map(Path::to_path_buf), &compiled, services.clone())?;
-    let (mut tui_exit, tui_thread) = if let Some(prepared) = tui {
+    let mut listeners = JoinSet::new();
+    let (repeat_sender, repeat_result_receiver) = if let Some(prepared) = repeat {
+        listeners.spawn(prepared.executor.run(signal.clone()));
+        (
+            Some(prepared.request_sender),
+            Some(prepared.result_receiver),
+        )
+    } else {
+        (None, None)
+    };
+    let mut tui = if let Some(prepared) = tui {
         let metrics = prepared.ui.metrics();
         let task = spawn_tui(
             prepared.receiver,
@@ -120,20 +139,35 @@ async fn run_proxy(
         )
         .context("could not start terminal UI")?;
         let (exit, thread) = task.into_parts();
-        (Some(exit), Some(thread))
+        Some(RunningTui {
+            exit,
+            thread,
+            tracing_router: prepared.tracing_router,
+        })
     } else {
-        (None, None)
+        None
     };
-    let mut listeners = JoinSet::new();
-    if let Some(executor) = repeat_executor {
-        listeners.spawn(executor.run(signal.clone()));
-    }
     for server in servers {
         listeners.spawn(server.run(signal.clone()));
     }
-    let (mut first_failure, audit_completed_early) =
-        wait_for_shutdown_trigger(&mut listeners, &mut tui_exit, &mut audit_task).await?;
+    let trigger = wait_for_shutdown_trigger(
+        &mut listeners,
+        &mut tui,
+        &mut audit_task,
+        wait_for_shutdown_signal(),
+    )
+    .await;
     shutdown.shutdown();
+    let mut audit_task = Some(audit_task);
+    let mut first_failure = match trigger {
+        ShutdownTrigger::Requested => None,
+        ShutdownTrigger::Failed(error) => Some(error),
+        ShutdownTrigger::AuditStopped(error) => {
+            // Its JoinHandle has already yielded its result and must not be polled again.
+            audit_task = None;
+            Some(error)
+        }
+    };
     while let Some(joined) = listeners.join_next().await {
         if first_failure.is_none() {
             first_failure = drained_listener_failure(joined);
@@ -143,22 +177,29 @@ async fn run_proxy(
         task.abort();
         let _join_result = task.await;
     }
-    if let Some(router) = tracing_router.as_ref() {
-        router.disconnect();
+    if let Some(tui) = tui.as_ref() {
+        tui.tracing_router.disconnect();
     }
     drop(services);
 
-    if !audit_completed_early {
-        let audit_result = audit_task
-            .await
-            .context("audit writer task failed to join")?;
-        audit_result.context("audit writer failed")?;
+    if let Some(audit_task) = audit_task {
+        let result = match audit_task.await {
+            Ok(result) => result.context("audit writer failed"),
+            Err(error) => Err(AppError::new(error).context("audit writer task failed to join")),
+        };
+        if first_failure.is_none() {
+            first_failure = result.err();
+        }
     }
-    if let Some(thread) = tui_thread {
-        let result = thread
+    if let Some(tui) = tui {
+        let result = tui
+            .thread
             .join()
-            .map_err(|_| AppError::msg("terminal UI thread panicked"))?;
-        result.context("terminal UI failed")?;
+            .map_err(|_| AppError::msg("terminal UI thread panicked"))
+            .and_then(|result| result.context("terminal UI failed"));
+        if first_failure.is_none() {
+            first_failure = result.err();
+        }
     }
     if let Some(error) = first_failure {
         return Err(error);
@@ -166,33 +207,34 @@ async fn run_proxy(
     Ok(())
 }
 
-type PreparedRepeat = (
-    Option<HttpRepeatExecutor>,
-    Option<tokio::sync::mpsc::Sender<freja_policy::hook::RepeatRequest>>,
-    Option<tokio::sync::mpsc::Receiver<freja_policy::hook::RepeatResult>>,
-);
+/// Repeat execution and both channel endpoints are prepared as one capability.
+struct PreparedRepeat {
+    executor: HttpRepeatExecutor,
+    request_sender: tokio::sync::mpsc::Sender<freja_policy::hook::RepeatRequest>,
+    result_receiver: tokio::sync::mpsc::Receiver<freja_policy::hook::RepeatResult>,
+}
 
 fn prepare_repeat_services(
     compiled: &CompiledConfig,
     services: &DataPlaneServices,
     limits: ProxyLimits,
-) -> PreparedRepeat {
+) -> Option<PreparedRepeat> {
     if compiled.runtime().hooks != HookMode::Interactive {
-        return (None, None, None);
+        return None;
     }
     let capacity = compiled.limits().ui_retained_rows();
     let (request_sender, request_receiver) = tokio::sync::mpsc::channel(capacity);
     let (result_sender, result_receiver) = tokio::sync::mpsc::channel(capacity);
-    (
-        Some(HttpRepeatExecutor::new(
+    Some(PreparedRepeat {
+        executor: HttpRepeatExecutor::new(
             request_receiver,
             result_sender,
             services.clone(),
             limits,
-        )),
-        Some(request_sender),
-        Some(result_receiver),
-    )
+        ),
+        request_sender,
+        result_receiver,
+    })
 }
 
 fn attach_tui_services(
@@ -368,34 +410,37 @@ fn spawn_reload_task(
     Ok(None)
 }
 
-async fn wait_for_tui_exit(exit: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
-    match exit {
-        Some(exit) => {
-            let _exit_result = exit.await;
+async fn wait_for_tui_exit(tui: &mut Option<RunningTui>) {
+    match tui {
+        Some(tui) => {
+            let _exit_result = (&mut tui.exit).await;
         }
         None => std::future::pending::<()>().await,
     }
 }
 
+/// Why shutdown started, including whether the audit result was already consumed.
+enum ShutdownTrigger {
+    Requested,
+    Failed(AppError),
+    AuditStopped(AppError),
+}
+
 async fn wait_for_shutdown_trigger(
     listeners: &mut JoinSet<Result<(), freja_proxy::ProxyError>>,
-    tui_exit: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    tui: &mut Option<RunningTui>,
     audit_task: &mut tokio::task::JoinHandle<Result<(), freja_audit::AuditError>>,
-) -> AppResult<(Option<AppError>, bool)> {
-    let mut audit_completed_early = false;
-    let failure = tokio::select! {
-        signal_result = wait_for_shutdown_signal() => {
-            signal_result?;
-            None
-        }
-        joined = listeners.join_next() => Some(early_listener_failure(joined)),
-        () = wait_for_tui_exit(tui_exit) => None,
-        joined = audit_task => {
-            audit_completed_early = true;
-            Some(early_audit_writer_failure(joined))
-        }
-    };
-    Ok((failure, audit_completed_early))
+    signal: impl std::future::Future<Output = AppResult<()>>,
+) -> ShutdownTrigger {
+    tokio::select! {
+        signal_result = signal => match signal_result {
+            Ok(()) => ShutdownTrigger::Requested,
+            Err(error) => ShutdownTrigger::Failed(error),
+        },
+        joined = listeners.join_next() => ShutdownTrigger::Failed(early_listener_failure(joined)),
+        () = wait_for_tui_exit(tui) => ShutdownTrigger::Requested,
+        joined = audit_task => ShutdownTrigger::AuditStopped(early_audit_writer_failure(joined)),
+    }
 }
 
 async fn bind_configured_servers(
@@ -499,5 +544,44 @@ impl BoundServer {
             Self::Http(server) => server.run(shutdown).await,
             Self::Socks5(server) => server.run(shutdown).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use super::{AppError, ShutdownTrigger, wait_for_shutdown_trigger};
+
+    #[tokio::test]
+    async fn signal_failure_remains_a_shutdown_trigger_with_the_audit_task_pending() {
+        let mut listeners = tokio::task::JoinSet::new();
+        listeners.spawn(pending());
+        let mut audit_task = tokio::spawn(pending());
+        let trigger = wait_for_shutdown_trigger(
+            &mut listeners,
+            &mut None,
+            &mut audit_task,
+            ready(Err(AppError::msg("signal unavailable"))),
+        )
+        .await;
+        assert!(
+            matches!(trigger, ShutdownTrigger::Failed(error) if error.to_string() == "signal unavailable")
+        );
+        assert!(!audit_task.is_finished());
+        listeners.shutdown().await;
+        audit_task.abort();
+        assert!(audit_task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn early_audit_completion_is_distinguished_from_an_unpolled_audit_task() {
+        let mut listeners = tokio::task::JoinSet::new();
+        listeners.spawn(pending());
+        let mut audit_task = tokio::spawn(ready(Ok(())));
+        let trigger =
+            wait_for_shutdown_trigger(&mut listeners, &mut None, &mut audit_task, pending()).await;
+        assert!(matches!(trigger, ShutdownTrigger::AuditStopped(_)));
+        listeners.shutdown().await;
     }
 }

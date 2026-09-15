@@ -179,6 +179,13 @@ the bounded TUI router before listener startup and disconnects that router
 before joining the terminal thread. The production multi-listener runtime uses
 Tokio; the generic Pingora 0.8.1 `ServerApp` adapter remains compile-tested.
 
+Prepared and running TUI resources group the tracing route with the terminal
+channel or thread handles. Repeat preparation similarly groups its executor
+and request/result endpoints. Shutdown distinguishes a requested stop, another
+failure, and an already-consumed audit result. Signal errors enter the same
+drain path; audit failure still permits joining the terminal thread, and an
+audit task that already completed is never polled twice.
+
 ## Decision flow
 
 ```mermaid

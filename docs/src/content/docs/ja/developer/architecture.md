@@ -92,6 +92,8 @@ domain所有の`EvaluationTarget` snapshotはruntime型を含まず、要求先�
 
 bootstrap/error-erasure境界です。複数listener、signal、audit writer、compatible SIGHUP reload、stored inputのverify/replayを所有します。compiled configurationをsubsystem所有runtime inputへ変換し、UI非依存data-plane eventを現在のpresentationへadaptします。listener起動前に通常terminal tracing writerまたはbounded TUI routerを選び、terminal threadをjoinする前にrouterを切断します。production multi-listener runtimeはTokioを使い、generic Pingora 0.8.1 `ServerApp` adapterもcompile-testします。
 
+準備中・実行中のTUIリソースは、tracing経路とterminal channelまたはthread handleを同じ型にまとめます。repeatの準備もexecutorとrequest/resultの両端をまとめます。終了契機は通常の終了要求、その他の失敗、取得済みのaudit結果を区別します。signalエラーも同じdrain処理を通り、audit失敗時もterminal threadをjoinします。完了済みaudit taskを二度pollしません。
+
 ## Decision flow
 
 ```mermaid
