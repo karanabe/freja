@@ -11,8 +11,8 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::{
-    ConnectionTaskHandle, DataPlaneServices, FlowInspector, ForwardTarget, HttpService, ProxyBody,
-    ProxyError, RelayLimits, RelayStats, RelayTermination, ShutdownSignal, audit_context,
+    ConnectionTaskHandle, DataPlaneServices, FlowInspector, HttpService, ProxyBody, ProxyError,
+    RelayLimits, RelayStats, RelayTermination, ShutdownSignal, TargetAuthority, audit_context,
     authorize_and_resolve, connect_any, headers,
     intercept::run_intercepted_tunnel,
     record_action, relay,
@@ -32,7 +32,7 @@ impl HttpService {
             .await?;
         self.pause_connect_request(transaction_id, &mut request)
             .await?;
-        let target = match ForwardTarget::from_connect(request.uri()) {
+        let target = match TargetAuthority::from_connect(request.uri()) {
             Ok(target) => target,
             Err(error) => return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string())),
         };
@@ -130,7 +130,7 @@ impl HttpService {
         on_upgrade: OnUpgrade,
         upstream: TcpStream,
         selected_address: SocketAddr,
-        target: &ForwardTarget,
+        target: &TargetAuthority,
         transaction_id: TransactionId,
     ) -> Result<ConnectionTaskHandle, ProxyError> {
         let services = self.services.clone();

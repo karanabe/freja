@@ -29,8 +29,8 @@ use tokio_rustls::TlsAcceptor;
 const MINIMUM_HTTP1_READ_BUFFER_BYTES: usize = 8 * 1_024;
 
 use super::{
-    DataPlaneServices, ForwardTarget, HttpService, ProxyBody, ProxyError, RelayStats,
-    ShutdownSignal, audit_context,
+    DataPlaneServices, HttpService, ProxyBody, ProxyError, RelayStats, ShutdownSignal,
+    TargetAuthority, audit_context,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,7 @@ pub(super) async fn run_intercepted_tunnel(
     upstream: tokio::net::TcpStream,
     acceptor: TlsAcceptor,
     interceptor: std::sync::Arc<crate::TlsInterceptor>,
-    target: ForwardTarget,
+    target: TargetAuthority,
     selected_address: SocketAddr,
     service: HttpService,
     services: DataPlaneServices,
@@ -308,7 +308,7 @@ async fn serve_intercepted_http<Downstream, Upstream>(
     downstream: Downstream,
     upstream: Upstream,
     service: HttpService,
-    target: ForwardTarget,
+    target: TargetAuthority,
     selected_address: SocketAddr,
     idle_timeout: std::time::Duration,
     shutdown: ShutdownSignal,
@@ -348,7 +348,7 @@ async fn serve_intercepted_http1<Downstream, Upstream>(
     downstream: Downstream,
     upstream: Upstream,
     service: HttpService,
-    target: ForwardTarget,
+    target: TargetAuthority,
     selected_address: SocketAddr,
     mut shutdown: ShutdownSignal,
 ) -> Result<(), ProxyError>
@@ -403,7 +403,7 @@ async fn serve_intercepted_http2<Downstream, Upstream>(
     downstream: Downstream,
     upstream: Upstream,
     service: HttpService,
-    target: ForwardTarget,
+    target: TargetAuthority,
     selected_address: SocketAddr,
     idle_timeout: std::time::Duration,
     mut shutdown: ShutdownSignal,

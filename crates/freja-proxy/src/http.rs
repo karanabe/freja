@@ -16,7 +16,7 @@ pub fn is_valid_absolute_target(uri: &http::Uri) -> bool {
 
 /// Exercises the production CONNECT authority-form target parser.
 pub fn is_valid_connect_target(uri: &http::Uri) -> bool {
-    target::ForwardTarget::from_connect(uri).is_ok()
+    target::TargetAuthority::from_connect(uri).is_ok()
 }
 
 /// Exercises production framing validation for fuzzers and diagnostics.

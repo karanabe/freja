@@ -2,7 +2,7 @@
 title: Architecture
 description: Crate boundaries, data flow, runtime snapshots, and invariants for Freja contributors.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-09-15
 tags:
   - architecture
   - developer
@@ -102,6 +102,12 @@ regenerates `Host`, removes hop-by-hop headers, rejects ambiguous framing, and
 streams bodies. CONNECT policy and upstream connection finish before the 200
 response commits. Static TCP and SOCKS5 share destination authorization,
 bounded relay, inspection, hooks, audit, metrics, and shutdown.
+
+Absolute-form forwarding uses a `ForwardTarget` with a mandatory origin-form
+URI. `TargetAuthority` owns the validated host and port and pins intercepted
+requests to the CONNECT destination. Only an absent port uses the HTTP/HTTPS
+default; an empty, zero, or out-of-range explicit port is rejected before
+destination evaluation.
 
 Public listener constructors consume proxy-owned `ProxyLimits`, and TLS/capture
 setup uses proxy-owned validated inputs. `freja-config` values are translated

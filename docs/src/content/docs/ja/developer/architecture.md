@@ -2,7 +2,7 @@
 title: アーキテクチャ
 description: Freja contributor向けのcrate境界、data flow、runtime snapshot、不変条件です。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-09-15
 tags:
   - アーキテクチャ
   - 開発者
@@ -69,6 +69,8 @@ central redaction後にtyped version-2 eventをserializeし、replayはversion 1
 ### `freja-proxy`
 
 transport behaviorを所有します。HyperがHTTP/1 absolute-formとCONNECTを処理し、Frejaが`Host`再生成、hop-by-hop除去、ambiguous framing拒否、body streamingを担います。CONNECT policyとupstream接続は200 commit前に完了します。static TCPとSOCKS5はdestination authorization、bounded relay、inspection、Hook、audit、metrics、shutdownを共有します。
+
+absolute-form転送の`ForwardTarget`はorigin-form URIを必ず保持します。`TargetAuthority`は検証済みhostとportを所有し、intercepted requestをCONNECT宛先へ固定します。HTTP/HTTPSの既定portを使うのはportの省略時だけです。明示された空・ゼロ・範囲外のportはdestination評価前に拒否します。
 
 public listener constructorはproxy所有の`ProxyLimits`を受け取り、TLS/capture setupもproxy所有のvalidated inputを使います。`freja-config`の値は`freja` composition rootで変換し、configuration/UI型をdata-plane crateへ漏らしません。
 

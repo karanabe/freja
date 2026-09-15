@@ -9,7 +9,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use super::{
     body::{BodyError, BodyFrame, CollectError, ProxyBody, channel, collect_bounded, full},
     headers,
-    target::ForwardTarget,
+    target::{ForwardTarget, TargetAuthority},
     wire::RequestCaptureHandle,
 };
 use crate::{

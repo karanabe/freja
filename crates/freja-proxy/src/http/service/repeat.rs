@@ -248,18 +248,13 @@ impl HttpRepeatExecutor {
         let (target, scheme) = ForwardTarget::from_repeat(&command.request.uri)
             .map_err(|_| AttemptError::Category(RepeatFailureCategory::InvalidRequest))?;
         if scheme == ForwardScheme::Https
-            && self
-                .services
-                .tls_interceptor()
-                .is_none_or(|interceptor| !interceptor.should_intercept(target.host()))
+            && self.services.tls_interceptor().is_none_or(|interceptor| {
+                !interceptor.should_intercept(target.destination().host())
+            })
         {
             return Err(AttemptError::Category(RepeatFailureCategory::Tls));
         }
-        let Some(origin_uri) = target.origin_uri().cloned() else {
-            return Err(AttemptError::Category(
-                RepeatFailureCategory::InvalidRequest,
-            ));
-        };
+        let origin_uri = target.origin_uri().clone();
         let policy_path = origin_uri
             .path_and_query()
             .map_or("/", |value| value.as_str())
@@ -267,11 +262,11 @@ impl HttpRepeatExecutor {
         let mut headers = command.request.headers.clone();
         headers::strip_hop_by_hop(&mut headers)
             .map_err(|_| AttemptError::Category(RepeatFailureCategory::InvalidRequest))?;
-        regenerate_host(&mut headers, target.authority())?;
+        regenerate_host(&mut headers, target.destination().authority())?;
         let requested = RequestedTargetFacts::new(
             command.source.source_ip,
-            target.host().clone(),
-            target.port(),
+            target.destination().host().clone(),
+            target.destination().port(),
             Protocol::Http,
         );
         let addresses = authorize_and_resolve(
@@ -307,7 +302,7 @@ impl HttpRepeatExecutor {
             &mut headers,
         )
         .await?;
-        regenerate_host(&mut headers, target.authority())?;
+        regenerate_host(&mut headers, target.destination().authority())?;
         let body = self
             .prepare_request_body(
                 session_id,
@@ -345,7 +340,11 @@ impl HttpRepeatExecutor {
                     .ok_or(AttemptError::Category(RepeatFailureCategory::Tls))?;
                 let tls = timeout(
                     self.limits.connect_timeout,
-                    interceptor.connect_upstream(upstream, target.host(), Some(b"http/1.1")),
+                    interceptor.connect_upstream(
+                        upstream,
+                        target.destination().host(),
+                        Some(b"http/1.1"),
+                    ),
                 )
                 .await
                 .map_err(|_| AttemptError::Category(RepeatFailureCategory::Tls))?

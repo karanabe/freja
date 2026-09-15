@@ -1,6 +1,28 @@
 use super::*;
 
 #[tokio::test]
+async fn explicit_invalid_ports_are_rejected_before_destination_evaluation() {
+    let (services, mut audit) = services(Vec::new(), local_access());
+    let (proxy, shutdown, proxy_task) = bind_proxy(vec![Port::HTTPS], services).await;
+    for port in ["", "0", "65536", "999999999999999999"] {
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client.write_all(format!(
+            "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: ignored.invalid\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        let response = String::from_utf8(read_head(&mut client).await).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "port {port:?}: {response}"
+        );
+    }
+    stop_proxy(shutdown, proxy_task).await;
+    assert!(!collect_events(&mut audit).iter().any(|envelope| matches!(
+        envelope.event,
+        AuditEvent::AclEvaluated { .. } | AuditEvent::TargetResolved { .. }
+    )));
+}
+
+#[tokio::test]
 async fn absolute_form_is_forwarded_as_origin_form_with_regenerated_host() {
     let (origin, observed_request, origin_task) = spawn_origin().await;
     let deny_spoofed_host = AclRule {

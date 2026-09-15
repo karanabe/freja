@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 
 use super::{
-    CollectError, ForwardTarget, HttpService, ProxyBody, ProxyError, audit_context,
-    authorize_and_resolve,
+    CollectError, ForwardTarget, HttpService, ProxyBody, ProxyError, TargetAuthority,
+    audit_context, authorize_and_resolve,
     body::{
         block_page, normalize_no_content_headers, remove_body_length_for_streaming_hooks,
         response_has_no_content, set_content_length,
@@ -30,7 +30,7 @@ impl HttpService {
     pub(super) async fn handle_intercepted(
         &self,
         request: Request<Incoming>,
-        target: &ForwardTarget,
+        target: &TargetAuthority,
         selected_address: SocketAddr,
         protocol: InterceptedProtocol,
         upstream: &Arc<Mutex<InterceptedUpstreamSender>>,
@@ -75,7 +75,7 @@ impl HttpService {
     pub(super) async fn forward_intercepted(
         &self,
         mut request: Request<Incoming>,
-        target: &ForwardTarget,
+        target: &TargetAuthority,
         selected_address: SocketAddr,
         transaction_id: TransactionId,
         protocol: InterceptedProtocol,
@@ -183,31 +183,26 @@ impl HttpService {
             Err(error) => return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string())),
         };
         let repeat_uri = Some(request.uri().clone());
-        let policy_path = target.origin_uri().map_or_else(
-            || "/".to_owned(),
-            |uri| {
-                uri.path_and_query()
-                    .map_or("/", |value| value.as_str())
-                    .to_owned()
-            },
-        );
+        let policy_path = target
+            .origin_uri()
+            .path_and_query()
+            .map_or("/", |value| value.as_str())
+            .to_owned();
         if let Err(error) = headers::strip_hop_by_hop(request.headers_mut()) {
             return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string()));
         }
-        if !regenerate_host(request.headers_mut(), target.authority()) {
+        if !regenerate_host(request.headers_mut(), target.destination().authority()) {
             return Ok(text_response(
                 StatusCode::BAD_REQUEST,
                 "invalid target authority",
             ));
         }
-        if let Some(origin_uri) = target.origin_uri() {
-            *request.uri_mut() = origin_uri.clone();
-        }
+        *request.uri_mut() = target.origin_uri().clone();
         *request.version_mut() = Version::HTTP_11;
         let requested = RequestedTargetFacts::new(
             self.peer.ip(),
-            target.host().clone(),
-            target.port(),
+            target.destination().host().clone(),
+            target.destination().port(),
             Protocol::Http,
         );
         let mut shutdown = self.shutdown.clone();
@@ -245,7 +240,7 @@ impl HttpService {
 
         self.apply_request_head_hooks(transaction_id, &mut request)
             .await?;
-        if !regenerate_host(request.headers_mut(), target.authority()) {
+        if !regenerate_host(request.headers_mut(), target.destination().authority()) {
             return Ok(text_response(
                 StatusCode::BAD_REQUEST,
                 "invalid target authority",
