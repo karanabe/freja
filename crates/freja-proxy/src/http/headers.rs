@@ -12,6 +12,7 @@ pub(super) enum HeaderError {
     InvalidContentLength,
     ConflictingContentLength,
     InvalidConnectionToken,
+    InvalidAuthority,
 }
 
 impl fmt::Display for HeaderError {
@@ -33,6 +34,7 @@ impl fmt::Display for HeaderError {
             Self::ConflictingContentLength => {
                 formatter.write_str("conflicting Content-Length values")
             }
+            Self::InvalidAuthority => formatter.write_str("invalid target authority"),
             Self::InvalidConnectionToken => {
                 formatter.write_str("Connection header contains an invalid header name")
             }
@@ -58,6 +60,15 @@ pub(super) fn validate(headers: &HeaderMap, maximum: usize) -> Result<(), Header
     if has_content_length {
         validate_content_length(headers)?;
     }
+    Ok(())
+}
+
+/// Establish the upstream Host before evaluating HTTP ACLs. The typed hook
+/// validator protects Host from subsequent edits.
+pub(super) fn prepare_request(headers: &mut HeaderMap, authority: &str) -> Result<(), HeaderError> {
+    strip_hop_by_hop(headers)?;
+    let host = http::HeaderValue::from_str(authority).map_err(|_| HeaderError::InvalidAuthority)?;
+    headers.insert(header::HOST, host);
     Ok(())
 }
 

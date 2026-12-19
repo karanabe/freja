@@ -24,6 +24,11 @@ async fn connect_establishes_upstream_before_tunneling() {
 
     let events = collect_events(&mut audit);
     assert!(events.iter().any(|event| matches!(
+        &event.event,
+        AuditEvent::ReplayFactsObserved { facts: ReplayFacts::HttpRequest(facts) }
+            if facts.method() == "CONNECT" && facts.path() == echo.to_string()
+    )));
+    assert!(events.iter().any(|event| matches!(
         event.event,
         AuditEvent::TunnelClosed {
             client_to_upstream_bytes: 6,

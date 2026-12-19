@@ -40,9 +40,11 @@ behavior; they must not depend on public network services.
   checkpoint tamper detection.
 - `freja-proxy/tests/http_forward.rs` covers absolute-form, framing limits,
   CONNECT, auth, response policy, inspection, hooks, reload, TLS interception,
-  semantic intercepted HTTP/1.1/HTTP/2 forwarding, repeat HTTP/1.1 cleartext/TLS
-  execution with fresh correlation IDs and no second pause, pinning failure, and exact
+  intercepted HTTP/1.1 and HTTP/2 forwarding, pinning failure and exact
   TUI-only plain HTTP/1 request/response ingress capture.
+- `http_forward/repeat.rs` checks fresh IDs and no second pause for HTTP/1.1
+  Repeat, authenticated TLS, request denial before connecting, response denial,
+  and bounded retention after mutation.
 - `tcp_static.rs` and `socks_forward.rs` cover relay, DNS reauthorization,
   detours, limits, inspection, and authentication.
 - CLI tests cover configuration behavior, no-overwrite audit segments, and

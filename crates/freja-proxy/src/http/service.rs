@@ -1,8 +1,8 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
-use freja_audit::{AuditEnvelope, AuditEvent, AuthenticationOutcome};
+use freja_audit::{AuditContext, AuditEnvelope, AuditEvent, AuthenticationOutcome};
 use freja_domain::{HttpStatusCode, RuleId, SessionId, TransactionId};
-use http::{Method, Request, Response};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use hyper::body::Incoming;
 use tokio::{sync::mpsc, task::JoinHandle};
 
@@ -14,8 +14,8 @@ use super::{
 };
 use crate::{
     DataPlaneServices, ProxyError, ProxyLimits, ShutdownSignal,
-    destination::{audit_context, authorize_and_resolve, connect_any, record_action},
-    inspection::{BodyTransform, FlowInspector},
+    destination::{audit_context, record_action},
+    inspection::FlowInspector,
     tcp::relay::{RelayLimits, RelayStats, RelayTermination, relay},
 };
 
@@ -24,6 +24,7 @@ mod connect;
 mod forward;
 mod hooks;
 mod intercept;
+mod policy;
 mod repeat;
 mod response;
 
@@ -44,6 +45,16 @@ pub(super) struct HttpService {
     shutdown: ShutdownSignal,
     task_sender: mpsc::Sender<ConnectionTaskHandle>,
     request_capture: Option<RequestCaptureHandle>,
+}
+
+/// One HTTP transaction, independent of the listener and the upstream transport.
+/// Repeat creates its own session and transaction but retains the original client IP.
+struct HttpExchange<'a> {
+    services: &'a DataPlaneServices,
+    limits: &'a ProxyLimits,
+    source_ip: IpAddr,
+    session_id: SessionId,
+    transaction_id: TransactionId,
 }
 
 impl HttpService {
@@ -72,20 +83,29 @@ impl HttpService {
         }
     }
 
+    fn exchange(&self) -> HttpExchange<'_> {
+        HttpExchange::new(
+            &self.services,
+            &self.limits,
+            self.peer.ip(),
+            self.session_id,
+        )
+    }
+
     pub(super) async fn handle(
         &self,
         request: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, ProxyError> {
-        let transaction_id = TransactionId::new();
+        let exchange = self.exchange();
         if let Some(capture) = &self.request_capture {
-            capture.bind(transaction_id);
+            capture.bind(exchange.transaction_id);
         }
-        self.audit_request(transaction_id, &request).await?;
+        exchange.observe_request(&request).await?;
         if let Some(authentication) = self.connect_ports.authentication() {
             let authenticated = authenticate_proxy_request(request.headers(), authentication);
             self.services
                 .publish(AuditEnvelope {
-                    context: audit_context(self.session_id, Some(transaction_id), &self.services),
+                    context: exchange.audit_context(),
                     event: AuditEvent::ProxyAuthentication {
                         outcome: if authenticated {
                             AuthenticationOutcome::Accepted
@@ -99,48 +119,54 @@ impl HttpService {
                 let response = proxy_authentication_required(authentication);
                 let status = HttpStatusCode::new(response.status().as_u16())
                     .map_err(ProxyError::InvalidHttpStatus)?;
-                let response_headers = headers::audit_headers(response.headers());
-                self.audit_response(transaction_id, status, response_headers)
-                    .await?;
+                exchange.audit_response(status, response.headers()).await?;
                 return Ok(response);
             }
         }
         let response = if request.method() == Method::CONNECT {
-            self.connect(request, transaction_id).await
+            self.connect(request, &exchange).await
         } else {
-            self.forward(request, transaction_id).await
+            self.forward(request, &exchange).await
         };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => response_for_error(error)?,
-        };
-        let status = HttpStatusCode::new(response.status().as_u16())
-            .map_err(ProxyError::InvalidHttpStatus)?;
-        let response_headers = headers::audit_headers(response.headers());
-        if self.services.publishes_events() {
-            self.services.publish_http_response_event(
-                self.session_id,
-                transaction_id,
-                status,
-                format!("{:?}", response.version()),
-                headers::presentation_headers(response.headers()),
-            );
-        }
-        self.audit_response(transaction_id, status, response_headers)
-            .await?;
-        Ok(response)
+        exchange.finish(response).await
     }
-    async fn audit_request(
-        &self,
-        transaction_id: TransactionId,
-        request: &Request<Incoming>,
-    ) -> Result<(), ProxyError> {
+
+    async fn register_task(&self, handle: ConnectionTaskHandle) -> Result<(), ProxyError> {
+        if let Err(error) = self.task_sender.send(handle).await {
+            error.0.abort();
+            return Err(ProxyError::TunnelRegistration);
+        }
+        Ok(())
+    }
+}
+
+impl<'a> HttpExchange<'a> {
+    fn new(
+        services: &'a DataPlaneServices,
+        limits: &'a ProxyLimits,
+        source_ip: IpAddr,
+        session_id: SessionId,
+    ) -> Self {
+        Self {
+            services,
+            limits,
+            source_ip,
+            session_id,
+            transaction_id: TransactionId::new(),
+        }
+    }
+
+    fn audit_context(&self) -> AuditContext {
+        audit_context(self.session_id, Some(self.transaction_id), self.services)
+    }
+
+    async fn observe_request<B>(&self, request: &Request<B>) -> Result<(), ProxyError> {
         let method = request.method().as_str().to_owned();
         let target = request.uri().to_string();
         if self.services.publishes_events() {
             self.services.publish_http_event(
                 self.session_id,
-                transaction_id,
+                self.transaction_id,
                 method.clone(),
                 target.clone(),
                 format!("{:?}", request.version()),
@@ -149,7 +175,7 @@ impl HttpService {
         }
         self.services
             .publish(AuditEnvelope {
-                context: audit_context(self.session_id, Some(transaction_id), &self.services),
+                context: self.audit_context(),
                 event: AuditEvent::HttpRequestObserved {
                     method,
                     target,
@@ -159,25 +185,48 @@ impl HttpService {
             .await
     }
 
+    async fn finish(
+        &self,
+        result: Result<Response<ProxyBody>, ProxyError>,
+    ) -> Result<Response<ProxyBody>, ProxyError> {
+        let response = result.or_else(response_for_error)?;
+        self.observe_response(response.status(), response.version(), response.headers())
+            .await?;
+        Ok(response)
+    }
+
+    async fn observe_response(
+        &self,
+        status: StatusCode,
+        version: Version,
+        headers: &HeaderMap,
+    ) -> Result<(), ProxyError> {
+        let status = HttpStatusCode::new(status.as_u16()).map_err(ProxyError::InvalidHttpStatus)?;
+        if self.services.publishes_events() {
+            self.services.publish_http_response_event(
+                self.session_id,
+                self.transaction_id,
+                status,
+                format!("{version:?}"),
+                headers::presentation_headers(headers),
+            );
+        }
+        self.audit_response(status, headers).await
+    }
+
     async fn audit_response(
         &self,
-        transaction_id: TransactionId,
         status: HttpStatusCode,
-        headers: std::collections::BTreeMap<String, Vec<String>>,
+        headers: &HeaderMap,
     ) -> Result<(), ProxyError> {
         self.services
             .publish(AuditEnvelope {
-                context: audit_context(self.session_id, Some(transaction_id), &self.services),
-                event: AuditEvent::HttpResponseObserved { status, headers },
+                context: self.audit_context(),
+                event: AuditEvent::HttpResponseObserved {
+                    status,
+                    headers: headers::audit_headers(headers),
+                },
             })
             .await
-    }
-
-    async fn register_task(&self, handle: ConnectionTaskHandle) -> Result<(), ProxyError> {
-        if let Err(error) = self.task_sender.send(handle).await {
-            error.0.abort();
-            return Err(ProxyError::TunnelRegistration);
-        }
-        Ok(())
     }
 }

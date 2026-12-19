@@ -195,10 +195,6 @@ impl DataPlaneServices {
         Arc::clone(&self.snapshot.load().policy)
     }
 
-    pub(crate) fn inspection_mode(&self) -> InspectionMode {
-        self.snapshot.load().inspection_mode
-    }
-
     pub(crate) fn hooks(&self) -> &HookRunner {
         &self.hooks
     }

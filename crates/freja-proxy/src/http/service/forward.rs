@@ -1,30 +1,32 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 
-use freja_domain::{
-    Direction, EvaluationTarget, HttpRequestFacts, HttpResponseFacts, HttpStatusCode,
-    InspectionMode, Protocol, ReplayFacts, RequestedTargetFacts, ResolvedTargetFacts,
-    TransactionId,
-};
-use freja_policy::{PolicyFacts, hook::normalize_replaced_body_headers};
-use http::{HeaderValue, Method, Request, Response, StatusCode, Version, header};
+use freja_domain::{Direction, ResolvedTargetFacts, TransactionId};
+use freja_policy::hook::normalize_replaced_body_headers;
+use http::{Method, Request, Response, StatusCode, Uri, Version, header};
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::{net::TcpStream, sync::Mutex, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::Mutex,
+    time::timeout,
+};
 
 use super::{
-    CollectError, ForwardTarget, HttpService, ProxyBody, ProxyError, TargetAuthority,
-    audit_context, authorize_and_resolve,
-    body::{
-        block_page, normalize_no_content_headers, remove_body_length_for_streaming_hooks,
-        response_has_no_content, set_content_length,
-    },
-    collect_bounded, connect_any, full, headers,
+    CollectError, ForwardTarget, HttpExchange, HttpService, ProxyBody, ProxyError, TargetAuthority,
+    body::{RequestDisposition, block_page, prepare_streaming_headers, set_content_length},
+    collect_bounded, full, headers,
     intercept::{InterceptedProtocol, InterceptedUpstreamSender},
-    record_action,
-    response::{response_for_error, text_response},
+    response::{ResponseError, text_response},
 };
 use crate::http::wire::ResponseCaptureIo;
+
+/// Plain HTTP owns a new connection. Inner requests share the sender pinned
+/// to the authorized CONNECT destination and negotiated protocol.
+enum Upstream<'a> {
+    Plain(TcpStream),
+    Intercepted(&'a Mutex<InterceptedUpstreamSender>),
+}
 
 impl HttpService {
     pub(super) async fn handle_intercepted(
@@ -33,53 +35,31 @@ impl HttpService {
         target: &TargetAuthority,
         selected_address: SocketAddr,
         protocol: InterceptedProtocol,
-        upstream: &Arc<Mutex<InterceptedUpstreamSender>>,
+        upstream: &Mutex<InterceptedUpstreamSender>,
     ) -> Result<Response<ProxyBody>, ProxyError> {
-        let transaction_id = TransactionId::new();
-        self.audit_request(transaction_id, &request).await?;
+        let exchange = self.exchange();
+        exchange.observe_request(&request).await?;
         let response = self
             .forward_intercepted(
                 request,
+                &exchange,
                 target,
                 selected_address,
-                transaction_id,
                 protocol,
                 upstream,
             )
             .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => response_for_error(error)?,
-        };
-        let status = HttpStatusCode::new(response.status().as_u16())
-            .map_err(ProxyError::InvalidHttpStatus)?;
-        if self.services.publishes_events() {
-            self.services.publish_http_response_event(
-                self.session_id,
-                transaction_id,
-                status,
-                format!("{:?}", response.version()),
-                headers::presentation_headers(response.headers()),
-            );
-        }
-        self.audit_response(
-            transaction_id,
-            status,
-            headers::audit_headers(response.headers()),
-        )
-        .await?;
-        Ok(response)
+        exchange.finish(response).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn forward_intercepted(
+    async fn forward_intercepted(
         &self,
         mut request: Request<Incoming>,
+        exchange: &HttpExchange<'_>,
         target: &TargetAuthority,
         selected_address: SocketAddr,
-        transaction_id: TransactionId,
         protocol: InterceptedProtocol,
-        upstream: &Arc<Mutex<InterceptedUpstreamSender>>,
+        upstream: &Mutex<InterceptedUpstreamSender>,
     ) -> Result<Response<ProxyBody>, ProxyError> {
         if request.method() == Method::CONNECT {
             return Ok(text_response(
@@ -87,26 +67,26 @@ impl HttpService {
                 "nested CONNECT is not supported\n",
             ));
         }
-        if let Err(error) = headers::validate(request.headers(), self.limits.header_bytes) {
+        if let Err(error) = headers::validate(request.headers(), self.limits.header_bytes)
+            .and_then(|()| headers::prepare_request(request.headers_mut(), target.authority()))
+        {
             return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string()));
         }
-        let path_and_query = request
+        let path = request
             .uri()
             .path_and_query()
-            .map_or("/", |value| value.as_str())
-            .to_owned();
-        let repeat_uri = canonical_intercepted_uri(target.authority(), &path_and_query);
-        if let Err(error) = headers::strip_hop_by_hop(request.headers_mut()) {
-            return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string()));
-        }
-        if !regenerate_host(request.headers_mut(), target.authority()) {
-            return Ok(text_response(
-                StatusCode::BAD_REQUEST,
-                "invalid CONNECT authority",
-            ));
-        }
-        let Some(uri) = intercepted_upstream_uri(protocol, target.authority(), &path_and_query)
-        else {
+            .map_or("/", |value| value.as_str());
+        let repeat_uri = Uri::builder()
+            .scheme("https")
+            .authority(target.authority())
+            .path_and_query(path)
+            .build()
+            .ok();
+        let uri = match protocol {
+            InterceptedProtocol::Http1 => path.parse().ok(),
+            InterceptedProtocol::Http2 => repeat_uri.clone(),
+        };
+        let Some(uri) = uri else {
             return Ok(text_response(
                 StatusCode::BAD_REQUEST,
                 "invalid intercepted request target",
@@ -115,65 +95,24 @@ impl HttpService {
         *request.uri_mut() = uri;
         *request.version_mut() = protocol.http_version();
 
-        let requested = RequestedTargetFacts::new(
-            self.peer.ip(),
-            target.host().clone(),
-            target.port(),
-            Protocol::Http,
-        );
-        if let Some(response) = self
-            .evaluate_http_policy(
-                &requested,
-                &[selected_address],
-                transaction_id,
-                request.method().as_str(),
-                &path_and_query,
-                request.headers(),
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        self.apply_request_head_hooks(transaction_id, &mut request)
+        let requested = target.requested_from(exchange.source_ip);
+        exchange
+            .authorize_request(&requested, &[selected_address], &request)
             .await?;
-        if !regenerate_host(request.headers_mut(), target.authority()) {
-            return Ok(text_response(
-                StatusCode::BAD_REQUEST,
-                "invalid CONNECT authority",
-            ));
-        }
-        let request_method = request.method().clone();
-        let resolved = ResolvedTargetFacts::new(requested.clone(), selected_address.ip());
-        let request = match self
-            .prepare_request_body(request, transaction_id, repeat_uri, &resolved)
-            .await?
-        {
-            Ok(request) => request,
-            Err(response) => return Ok(response),
-        };
-        let response = {
-            let mut sender = upstream.lock().await;
-            match timeout(self.limits.idle_timeout, sender.send_request(request)).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(ProxyError::UpstreamResponseTimedOut),
-            }
-        };
-        self.finish_response(
-            transaction_id,
-            response,
-            &requested,
-            selected_address,
-            &request_method,
+        self.forward_request(
+            request,
+            exchange,
+            repeat_uri,
+            ResolvedTargetFacts::new(requested, selected_address.ip()),
+            Upstream::Intercepted(upstream),
         )
         .await
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(super) async fn forward(
         &self,
         mut request: Request<Incoming>,
-        transaction_id: TransactionId,
+        exchange: &HttpExchange<'_>,
     ) -> Result<Response<ProxyBody>, ProxyError> {
         if let Err(error) = headers::validate(request.headers(), self.limits.header_bytes) {
             return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string()));
@@ -182,291 +121,132 @@ impl HttpService {
             Ok(target) => target,
             Err(error) => return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string())),
         };
-        let repeat_uri = Some(request.uri().clone());
-        let policy_path = target
-            .origin_uri()
-            .path_and_query()
-            .map_or("/", |value| value.as_str())
-            .to_owned();
-        if let Err(error) = headers::strip_hop_by_hop(request.headers_mut()) {
+        if let Err(error) =
+            headers::prepare_request(request.headers_mut(), target.destination().authority())
+        {
             return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string()));
         }
-        if !regenerate_host(request.headers_mut(), target.destination().authority()) {
-            return Ok(text_response(
-                StatusCode::BAD_REQUEST,
-                "invalid target authority",
-            ));
-        }
-        *request.uri_mut() = target.origin_uri().clone();
+        let repeat_uri = std::mem::replace(request.uri_mut(), target.origin_uri().clone());
         *request.version_mut() = Version::HTTP_11;
-        let requested = RequestedTargetFacts::new(
-            self.peer.ip(),
-            target.destination().host().clone(),
-            target.destination().port(),
-            Protocol::Http,
-        );
-        let mut shutdown = self.shutdown.clone();
-        let addresses = match authorize_and_resolve(
-            &requested,
-            &self.services,
-            self.session_id,
-            Some(transaction_id),
-            self.limits.connect_timeout,
-            &mut shutdown,
-        )
-        .await
-        {
-            Ok(addresses) => addresses,
-            Err(error) => return response_for_error(error),
-        };
-        if let Some(response) = self
-            .evaluate_http_policy(
-                &requested,
-                &addresses,
-                transaction_id,
-                request.method().as_str(),
-                &policy_path,
-                request.headers(),
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        let (upstream, selected_address) =
-            match connect_any(&addresses, self.limits.connect_timeout, &mut shutdown).await {
-                Ok(connected) => connected,
-                Err(error) => return response_for_error(error),
-            };
-
-        self.apply_request_head_hooks(transaction_id, &mut request)
+        let requested = target.destination().requested_from(exchange.source_ip);
+        let (upstream, selected_address) = exchange
+            .open_upstream(&requested, &request, &mut self.shutdown.clone())
             .await?;
-        if !regenerate_host(request.headers_mut(), target.destination().authority()) {
-            return Ok(text_response(
-                StatusCode::BAD_REQUEST,
-                "invalid target authority",
-            ));
-        }
-
-        let request_method = request.method().clone();
-        let resolved = ResolvedTargetFacts::new(requested.clone(), selected_address.ip());
-        let request = match self
-            .prepare_request_body(request, transaction_id, repeat_uri, &resolved)
-            .await?
-        {
-            Ok(request) => request,
-            Err(response) => return Ok(response),
-        };
-        let response = match self
-            .send_upstream_request(upstream, request, transaction_id)
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => return response_for_error(error),
-        };
-        self.finish_response(
-            transaction_id,
-            response,
-            &requested,
-            selected_address,
-            &request_method,
+        self.forward_request(
+            request,
+            exchange,
+            Some(repeat_uri),
+            ResolvedTargetFacts::new(requested, selected_address.ip()),
+            Upstream::Plain(upstream),
         )
         .await
     }
-    pub(super) async fn evaluate_http_policy(
-        &self,
-        requested: &RequestedTargetFacts,
-        addresses: &[SocketAddr],
-        transaction_id: TransactionId,
-        method: &str,
-        path: &str,
-        headers: &http::HeaderMap,
-    ) -> Result<Option<Response<ProxyBody>>, ProxyError> {
-        let snapshot = self.services.decision_snapshot();
-        let policy_headers = headers::policy_headers(headers);
-        let mut first_denial = None;
-        for address in addresses {
-            let facts = HttpRequestFacts::new(
-                ResolvedTargetFacts::new(requested.clone(), address.ip()),
-                method,
-                path,
-                policy_headers.clone(),
-            );
-            self.services
-                .publish_replay_facts(
-                    audit_context(self.session_id, Some(transaction_id), &self.services),
-                    ReplayFacts::HttpRequest(facts.clone()),
-                )
-                .await?;
-            let (decision, definition) = snapshot
-                .policy()
-                .evaluate_with_definition(PolicyFacts::HttpRequest(&facts));
-            self.services
-                .publish_decision(
-                    audit_context(self.session_id, Some(transaction_id), &self.services),
-                    decision.clone(),
-                    (definition, snapshot.enforcement()),
-                    EvaluationTarget::Resolved(facts.target().clone()),
-                )
-                .await?;
-            if !snapshot.permits(&decision) && first_denial.is_none() {
-                first_denial = Some(decision);
-            }
-        }
-        if let Some(decision) = first_denial {
-            record_action(
-                self.session_id,
-                Some(transaction_id),
-                &self.services,
-                decision,
-            )
-            .await?;
-            return Ok(Some(text_response(StatusCode::FORBIDDEN, "forbidden\n")));
-        }
-        Ok(None)
-    }
 
-    pub(super) async fn finish_response(
+    async fn forward_request(
         &self,
-        transaction_id: TransactionId,
-        mut response: Response<Incoming>,
-        requested: &RequestedTargetFacts,
-        selected_address: SocketAddr,
-        request_method: &Method,
+        mut request: Request<Incoming>,
+        exchange: &HttpExchange<'_>,
+        repeat_uri: Option<Uri>,
+        target: ResolvedTargetFacts,
+        upstream: Upstream<'_>,
     ) -> Result<Response<ProxyBody>, ProxyError> {
-        if let Err(error) = headers::validate(response.headers(), self.limits.header_bytes) {
-            return Ok(text_response(StatusCode::BAD_GATEWAY, &error.to_string()));
-        }
-        if !self
-            .evaluate_http_response_policy(transaction_id, requested, selected_address, &response)
+        exchange.apply_request_head_hooks(&mut request).await?;
+        let method = request.method().clone();
+        let request = match self
+            .prepare_request_body(request, exchange, repeat_uri, &target)
             .await?
         {
-            return Ok(block_page());
-        }
-        self.apply_response_head_hooks(transaction_id, &mut response)
-            .await?;
-        if let Err(error) = headers::strip_hop_by_hop(response.headers_mut()) {
-            return Ok(text_response(StatusCode::BAD_GATEWAY, &error.to_string()));
-        }
-        let (mut parts, body) = response.into_parts();
-        if response_has_no_content(request_method, parts.status) {
-            normalize_no_content_headers(request_method, parts.status, &mut parts.headers);
-            return Ok(Response::from_parts(parts, full(bytes::Bytes::new())));
-        }
-        let inspection_target = ResolvedTargetFacts::new(requested.clone(), selected_address.ip());
-        match self.services.inspection_mode() {
-            InspectionMode::Preflight => {
-                let bytes = match collect_bounded(
-                    body,
-                    self.limits.body_prefix_bytes,
-                    self.limits.read_timeout,
-                )
-                .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(CollectError::ReadTimedOut) => {
-                        return Ok(text_response(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "upstream body read timed out\n",
-                        ));
-                    }
-                    Err(error) => {
-                        return Ok(text_response(StatusCode::BAD_GATEWAY, &error.to_string()));
-                    }
-                };
-                if !self
-                    .inspect_preflight(
-                        transaction_id,
-                        Direction::HttpResponseBody,
-                        &bytes,
-                        &inspection_target,
-                    )
+            RequestDisposition::Forward(request) => request,
+            RequestDisposition::Respond(response) => return Ok(response),
+        };
+        let response = match upstream {
+            Upstream::Plain(stream) => {
+                self.send_upstream_request(stream, request, exchange.transaction_id)
                     .await?
-                {
-                    return Ok(block_page());
-                }
-                let transformed = self
-                    .transform_preflight_body(transaction_id, Direction::HttpResponseBody, bytes)
-                    .await?;
-                if transformed.replaced {
-                    normalize_replaced_body_headers(&mut parts.headers);
-                }
-                set_content_length(&mut parts.headers, transformed.bytes.len());
-                Ok(Response::from_parts(parts, full(transformed.bytes)))
             }
-            InspectionMode::Streaming => {
-                let body_may_change = self.services.hooks().may_mutate_response_body();
-                let decoded_replacement_allowed =
-                    !parts.headers.contains_key(header::CONTENT_ENCODING);
-                if body_may_change && !decoded_replacement_allowed {
+            Upstream::Intercepted(upstream) => {
+                let mut sender = upstream.lock().await;
+                timeout(self.limits.idle_timeout, sender.send_request(request))
+                    .await
+                    .map_err(|_| ProxyError::UpstreamResponseTimedOut)??
+            }
+        };
+        self.finish_response(exchange, response, &target, &method)
+            .await
+    }
+
+    async fn finish_response(
+        &self,
+        exchange: &HttpExchange<'_>,
+        response: Response<Incoming>,
+        target: &ResolvedTargetFacts,
+        method: &Method,
+    ) -> Result<Response<ProxyBody>, ProxyError> {
+        let (mut parts, body) = match exchange.prepare_response(response, target, method).await {
+            Ok(parts) => parts,
+            Err(ResponseError::Headers(error)) => {
+                return Ok(text_response(StatusCode::BAD_GATEWAY, &error.to_string()));
+            }
+            Err(ResponseError::Proxy(ProxyError::PolicyDenied { .. })) => return Ok(block_page()),
+            Err(ResponseError::Proxy(error)) => return Err(error),
+        };
+        let Some(body) = body else {
+            return Ok(Response::from_parts(parts, full(bytes::Bytes::new())));
+        };
+        let mut inspection = exchange.inspector(target);
+        let body = if inspection.uses_preflight() {
+            let bytes = match collect_bounded(
+                body,
+                self.limits.body_prefix_bytes,
+                self.limits.read_timeout,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(CollectError::ReadTimedOut) => {
                     return Ok(text_response(
-                        StatusCode::BAD_GATEWAY,
-                        "content-encoded response hooks require preflight mode\n",
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream body read timed out\n",
                     ));
                 }
-                if body_may_change {
-                    normalize_replaced_body_headers(&mut parts.headers);
+                Err(error) => {
+                    return Ok(text_response(StatusCode::BAD_GATEWAY, &error.to_string()));
                 }
-                remove_body_length_for_streaming_hooks(&mut parts.headers, body_may_change);
-                let body = self
-                    .start_streaming_inspection(
-                        body,
-                        transaction_id,
-                        Direction::HttpResponseBody,
-                        decoded_replacement_allowed,
-                        body_may_change,
-                        &inspection_target,
-                    )
-                    .await?;
-                Ok(Response::from_parts(parts, body))
+            };
+            let Some(transformed) = inspection
+                .preflight_http_body(Direction::HttpResponseBody, bytes)
+                .await?
+            else {
+                return Ok(block_page());
+            };
+            if transformed.replaced {
+                normalize_replaced_body_headers(&mut parts.headers);
             }
-        }
+            set_content_length(&mut parts.headers, transformed.bytes.len() as u64);
+            full(transformed.bytes)
+        } else {
+            let body_may_change = self.services.hooks().may_mutate_response_body();
+            let decoded_replacement_allowed = !parts.headers.contains_key(header::CONTENT_ENCODING);
+            if body_may_change && !decoded_replacement_allowed {
+                return Ok(text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "content-encoded response hooks require preflight mode\n",
+                ));
+            }
+            prepare_streaming_headers(&mut parts.headers, body_may_change);
+            self.start_streaming_inspection(
+                body,
+                inspection,
+                Direction::HttpResponseBody,
+                decoded_replacement_allowed,
+                body_may_change,
+            )
+            .await?
+        };
+        Ok(Response::from_parts(parts, body))
     }
 
-    pub(super) async fn evaluate_http_response_policy(
-        &self,
-        transaction_id: TransactionId,
-        requested: &RequestedTargetFacts,
-        selected_address: SocketAddr,
-        response: &Response<Incoming>,
-    ) -> Result<bool, ProxyError> {
-        let snapshot = self.services.decision_snapshot();
-        let status = HttpStatusCode::new(response.status().as_u16())
-            .map_err(ProxyError::InvalidHttpStatus)?;
-        let facts = HttpResponseFacts::new(
-            ResolvedTargetFacts::new(requested.clone(), selected_address.ip()),
-            status,
-            headers::policy_headers(response.headers()),
-        );
-        self.services
-            .publish_replay_facts(
-                audit_context(self.session_id, Some(transaction_id), &self.services),
-                ReplayFacts::HttpResponse(facts.clone()),
-            )
-            .await?;
-        let (decision, definition) = snapshot
-            .policy()
-            .evaluate_with_definition(PolicyFacts::HttpResponse(&facts));
-        self.services
-            .publish_decision(
-                audit_context(self.session_id, Some(transaction_id), &self.services),
-                decision.clone(),
-                (definition, snapshot.enforcement()),
-                EvaluationTarget::Resolved(facts.target().clone()),
-            )
-            .await?;
-        if snapshot.permits(&decision) {
-            return Ok(true);
-        }
-        record_action(
-            self.session_id,
-            Some(transaction_id),
-            &self.services,
-            decision,
-        )
-        .await?;
-        Ok(false)
-    }
-    pub(super) async fn establish_http_sender<Stream>(
+    async fn establish_http_sender<Stream>(
         &self,
         upstream: Stream,
     ) -> Result<http1::SendRequest<ProxyBody>, ProxyError>
@@ -502,7 +282,7 @@ impl HttpService {
         Ok(sender)
     }
 
-    pub(super) async fn send_upstream_request(
+    async fn send_upstream_request(
         &self,
         upstream: TcpStream,
         request: Request<ProxyBody>,
@@ -543,37 +323,4 @@ impl HttpService {
             Err(_) => Err(ProxyError::UpstreamResponseTimedOut),
         }
     }
-}
-
-fn regenerate_host(headers: &mut http::HeaderMap, authority: &str) -> bool {
-    let Ok(host) = HeaderValue::from_str(authority) else {
-        return false;
-    };
-    headers.insert(header::HOST, host);
-    true
-}
-
-fn intercepted_upstream_uri(
-    protocol: InterceptedProtocol,
-    authority: &str,
-    path_and_query: &str,
-) -> Option<http::Uri> {
-    match protocol {
-        InterceptedProtocol::Http1 => path_and_query.parse().ok(),
-        InterceptedProtocol::Http2 => http::Uri::builder()
-            .scheme("https")
-            .authority(authority)
-            .path_and_query(path_and_query)
-            .build()
-            .ok(),
-    }
-}
-
-fn canonical_intercepted_uri(authority: &str, path_and_query: &str) -> Option<http::Uri> {
-    http::Uri::builder()
-        .scheme("https")
-        .authority(authority)
-        .path_and_query(path_and_query)
-        .build()
-        .ok()
 }

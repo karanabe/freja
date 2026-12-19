@@ -1,5 +1,5 @@
 use freja_audit::AuditHookStage;
-use freja_domain::{HookMode, TransactionId};
+use freja_domain::HookMode;
 use freja_policy::hook::{
     BodyMutationPlan, HttpRequestHead, HttpRequestSnapshot, HttpResponseHead, InteractiveDecision,
     WireBody, apply_body_mutation, apply_head_mutation, apply_http_mutation,
@@ -7,18 +7,17 @@ use freja_policy::hook::{
 use http::{Request, Response};
 use hyper::body::Incoming;
 
-use super::{HttpService, ProxyError, audit_context};
+use super::{HttpExchange, ProxyError};
 
-impl HttpService {
+impl HttpExchange<'_> {
     pub(super) async fn pause_connect_request(
         &self,
-        transaction_id: TransactionId,
         request: &mut Request<Incoming>,
     ) -> Result<(), ProxyError> {
         if self.services.hooks().mode() != HookMode::Interactive {
             return Ok(());
         }
-        let context = audit_context(self.session_id, Some(transaction_id), &self.services);
+        let context = self.audit_context();
         let snapshot = HttpRequestSnapshot {
             method: request.method().clone(),
             uri: request.uri().clone(),
@@ -30,7 +29,7 @@ impl HttpService {
         };
         match self
             .services
-            .interactive_http_request(context, self.peer.ip(), transaction_id, snapshot)
+            .interactive_http_request(context, self.source_ip, self.transaction_id, snapshot)
             .await?
         {
             Some(InteractiveDecision::EditHeaders(plan)) => {
@@ -58,10 +57,9 @@ impl HttpService {
         }
     }
 
-    pub(super) async fn apply_request_head_hooks(
+    pub(super) async fn apply_request_head_hooks<B>(
         &self,
-        transaction_id: TransactionId,
-        request: &mut Request<Incoming>,
+        request: &mut Request<B>,
     ) -> Result<(), ProxyError> {
         if self.services.hooks().mode() == HookMode::Disabled {
             return Ok(());
@@ -72,7 +70,7 @@ impl HttpService {
             headers: request.headers().clone(),
         };
         let result = self.services.hooks().request_head(&input).await;
-        let context = audit_context(self.session_id, Some(transaction_id), &self.services);
+        let context = self.audit_context();
         self.services
             .publish_hook_outcome(context, AuditHookStage::HttpRequestHead, result.is_ok())
             .await?;
@@ -82,7 +80,6 @@ impl HttpService {
 
     pub(super) async fn apply_response_head_hooks(
         &self,
-        transaction_id: TransactionId,
         response: &mut Response<Incoming>,
     ) -> Result<(), ProxyError> {
         if self.services.hooks().mode() == HookMode::Disabled {
@@ -93,7 +90,7 @@ impl HttpService {
             headers: response.headers().clone(),
         };
         let result = self.services.hooks().response_head(&input).await;
-        let context = audit_context(self.session_id, Some(transaction_id), &self.services);
+        let context = self.audit_context();
         self.services
             .publish_hook_outcome(context, AuditHookStage::HttpResponseHead, result.is_ok())
             .await?;

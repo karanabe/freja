@@ -3,58 +3,51 @@ use std::net::SocketAddr;
 use freja_audit::{AuditEnvelope, AuditEvent, FlowOutcome};
 use freja_domain::{
     Decision, EnforcementAction, EvaluationTarget, HttpReject, MatchReason, PolicyStage, Protocol,
-    RequestedTargetFacts, ResolvedTargetFacts, SessionId, TransactionId,
+    ResolvedTargetFacts, SessionId, TransactionId,
 };
-use http::{Method, Request, Response, StatusCode};
+use http::{Request, Response, StatusCode};
 use hyper::{body::Incoming, upgrade::OnUpgrade};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::{
-    ConnectionTaskHandle, DataPlaneServices, FlowInspector, HttpService, ProxyBody, ProxyError,
-    RelayLimits, RelayStats, RelayTermination, ShutdownSignal, TargetAuthority, audit_context,
-    authorize_and_resolve, connect_any, headers,
-    intercept::run_intercepted_tunnel,
-    record_action, relay,
-    response::{response_for_error, text_response},
+    ConnectionTaskHandle, DataPlaneServices, FlowInspector, HttpExchange, HttpService, ProxyBody,
+    ProxyError, RelayLimits, RelayStats, RelayTermination, ShutdownSignal, TargetAuthority,
+    audit_context, headers, intercept::run_intercepted_tunnel, record_action, relay,
+    response::text_response,
 };
 
 impl HttpService {
     pub(super) async fn connect(
         &self,
         mut request: Request<Incoming>,
-        transaction_id: TransactionId,
+        exchange: &HttpExchange<'_>,
     ) -> Result<Response<ProxyBody>, ProxyError> {
         if let Err(error) = headers::validate(request.headers(), self.limits.header_bytes) {
             return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string()));
         }
-        self.apply_request_head_hooks(transaction_id, &mut request)
-            .await?;
-        self.pause_connect_request(transaction_id, &mut request)
-            .await?;
+        let transaction_id = exchange.transaction_id;
+        exchange.apply_request_head_hooks(&mut request).await?;
+        exchange.pause_connect_request(&mut request).await?;
         let target = match TargetAuthority::from_connect(request.uri()) {
             Ok(target) => target,
             Err(error) => return Ok(text_response(StatusCode::BAD_REQUEST, &error.to_string())),
         };
+        let requested = target.requested_from(exchange.source_ip);
         if !self.connect_ports.allows_connect_port(target.port()) {
             let snapshot = self.services.decision_snapshot();
             let decision = self.connect_port_denial(target.port(), &snapshot);
             self.services
                 .publish_decision(
-                    audit_context(self.session_id, Some(transaction_id), &self.services),
-                    decision.clone(),
+                    exchange.audit_context(),
+                    &decision,
                     (
                         freja_policy::evidence::RuleDefinition::ConnectPorts(
                             self.connect_ports.connect_ports(),
                         ),
                         snapshot.enforcement(),
                     ),
-                    EvaluationTarget::Requested(RequestedTargetFacts::new(
-                        self.peer.ip(),
-                        target.host().clone(),
-                        target.port(),
-                        Protocol::Http,
-                    )),
+                    EvaluationTarget::Requested(requested.clone()),
                 )
                 .await?;
             if !snapshot.permits(&decision) {
@@ -65,49 +58,13 @@ impl HttpService {
                     decision.clone(),
                 )
                 .await?;
-                return response_for_error(ProxyError::PolicyDenied { decision });
+                return Err(ProxyError::PolicyDenied { decision });
             }
         }
 
-        let requested = RequestedTargetFacts::new(
-            self.peer.ip(),
-            target.host().clone(),
-            target.port(),
-            Protocol::Http,
-        );
-        let mut shutdown = self.shutdown.clone();
-        let addresses = match authorize_and_resolve(
-            &requested,
-            &self.services,
-            self.session_id,
-            Some(transaction_id),
-            self.limits.connect_timeout,
-            &mut shutdown,
-        )
-        .await
-        {
-            Ok(addresses) => addresses,
-            Err(error) => return response_for_error(error),
-        };
-        if let Some(response) = self
-            .evaluate_http_policy(
-                &requested,
-                &addresses,
-                transaction_id,
-                Method::CONNECT.as_str(),
-                target.authority(),
-                request.headers(),
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        let (upstream, selected_address) =
-            match connect_any(&addresses, self.limits.connect_timeout, &mut shutdown).await {
-                Ok(connected) => connected,
-                Err(error) => return response_for_error(error),
-            };
-
+        let (upstream, selected_address) = exchange
+            .open_upstream(&requested, &request, &mut self.shutdown.clone())
+            .await?;
         let on_upgrade = hyper::upgrade::on(&mut request);
         let handle = self
             .start_connect_tunnel(
@@ -125,7 +82,7 @@ impl HttpService {
         Ok(text_response(StatusCode::OK, ""))
     }
 
-    pub(super) async fn start_connect_tunnel(
+    async fn start_connect_tunnel(
         &self,
         on_upgrade: OnUpgrade,
         upstream: TcpStream,
@@ -180,12 +137,7 @@ impl HttpService {
                 session_id,
                 transaction_id,
                 ResolvedTargetFacts::new(
-                    RequestedTargetFacts::new(
-                        self.peer.ip(),
-                        target.host().clone(),
-                        target.port(),
-                        Protocol::Http,
-                    ),
+                    target.requested_from(self.peer.ip()),
                     selected_address.ip(),
                 ),
                 relay_limits,
@@ -195,7 +147,7 @@ impl HttpService {
         Ok(handle)
     }
 
-    pub(super) fn connect_port_denial(
+    fn connect_port_denial(
         &self,
         port: freja_domain::Port,
         snapshot: &crate::runtime::DecisionSnapshot,

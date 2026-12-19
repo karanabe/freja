@@ -67,7 +67,7 @@ async fn authorize_requested_target(
         services
             .publish_decision(
                 audit_context(session_id, transaction_id, services),
-                requested_decision.clone(),
+                &requested_decision,
                 (definition, snapshot.enforcement()),
                 EvaluationTarget::Requested(selected.clone()),
             )
@@ -137,7 +137,7 @@ async fn authorize_resolved_targets(
             services
                 .publish_decision(
                     audit_context(session_id, transaction_id, services),
-                    decision.clone(),
+                    &decision,
                     (definition, snapshot.enforcement()),
                     EvaluationTarget::Resolved(resolved.clone()),
                 )
@@ -150,7 +150,7 @@ async fn authorize_resolved_targets(
         services
             .publish_decision(
                 audit_context(session_id, transaction_id, services),
-                decision.clone(),
+                &decision,
                 (definition, snapshot.enforcement()),
                 EvaluationTarget::Resolved(resolved),
             )

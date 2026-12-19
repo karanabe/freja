@@ -20,7 +20,6 @@ pub(crate) struct FlowInspector {
     transaction_id: Option<TransactionId>,
     protocol: Protocol,
     target: Option<ResolvedTargetFacts>,
-    mode: InspectionMode,
     client_to_upstream: StreamScanner,
     upstream_to_client: StreamScanner,
     http_request_body: StreamScanner,
@@ -51,7 +50,6 @@ impl FlowInspector {
         let upstream_to_client = decision.inspection().scanner(Direction::UpstreamToClient);
         let http_request_body = decision.inspection().scanner(Direction::HttpRequestBody);
         let http_response_body = decision.inspection().scanner(Direction::HttpResponseBody);
-        let mode = decision.inspection_mode();
         Self {
             services,
             decision,
@@ -59,7 +57,6 @@ impl FlowInspector {
             transaction_id,
             protocol,
             target: None,
-            mode,
             client_to_upstream,
             upstream_to_client,
             http_request_body,
@@ -73,8 +70,8 @@ impl FlowInspector {
         }
     }
 
-    pub(crate) const fn uses_preflight(&self) -> bool {
-        matches!(self.mode, InspectionMode::Preflight)
+    pub(crate) fn uses_preflight(&self) -> bool {
+        self.decision.inspection_mode() == InspectionMode::Preflight
     }
 
     /// Retains the selected connection only for immutable observer events.
@@ -105,23 +102,13 @@ impl FlowInspector {
             self.inspected_bytes[index] = self.inspected_bytes[index].saturating_add(count);
         }
         let inspected = &bytes[..count];
-        let findings = match (self.mode, direction) {
-            (
-                InspectionMode::Preflight | InspectionMode::Streaming,
-                Direction::ClientToUpstream,
-            ) => self.client_to_upstream.inspect(inspected),
-            (
-                InspectionMode::Preflight | InspectionMode::Streaming,
-                Direction::UpstreamToClient,
-            ) => self.upstream_to_client.inspect(inspected),
-            (InspectionMode::Preflight | InspectionMode::Streaming, Direction::HttpRequestBody) => {
-                self.http_request_body.inspect(inspected)
-            }
-            (
-                InspectionMode::Preflight | InspectionMode::Streaming,
-                Direction::HttpResponseBody,
-            ) => self.http_response_body.inspect(inspected),
+        let scanner = match direction {
+            Direction::ClientToUpstream => &mut self.client_to_upstream,
+            Direction::UpstreamToClient => &mut self.upstream_to_client,
+            Direction::HttpRequestBody => &mut self.http_request_body,
+            Direction::HttpResponseBody => &mut self.http_response_body,
         };
+        let findings = scanner.inspect(inspected);
         let context = audit_context(self.session_id, self.transaction_id, &self.services);
         for finding in findings {
             self.services
@@ -143,7 +130,7 @@ impl FlowInspector {
             self.services
                 .publish_inspection_decision(
                     context,
-                    decision.clone(),
+                    &decision,
                     (definition, self.decision.enforcement()),
                     self.target.as_ref(),
                 )
@@ -241,11 +228,25 @@ impl FlowInspector {
         }
     }
 
+    /// Check a complete, bounded HTTP body before running its mutation hook.
+    /// A rejected body is never offered to the hook.
+    pub(crate) async fn preflight_http_body(
+        &mut self,
+        direction: Direction,
+        bytes: bytes::Bytes,
+    ) -> Result<Option<BodyTransform>, ProxyError> {
+        if !self.permits(direction, &bytes).await? {
+            return Ok(None);
+        }
+        self.transform_http_body(direction, bytes, true)
+            .await
+            .map(Some)
+    }
+
     pub(crate) async fn transform_http_body(
         &self,
         direction: Direction,
         bytes: bytes::Bytes,
-        maximum_replacement_bytes: usize,
         decoded_replacement_allowed: bool,
     ) -> Result<BodyTransform, ProxyError> {
         if self.services.hooks().mode() == freja_domain::HookMode::Disabled {
@@ -282,7 +283,7 @@ impl FlowInspector {
                 MutationError::EncodedBodyReplacement,
             ));
         }
-        let automatic = apply_body_mutation(&body, &automatic_plan, maximum_replacement_bytes)
+        let automatic = apply_body_mutation(&body, &automatic_plan, self.maximum_inspected_bytes)
             .map_err(ProxyError::HookMutation)?;
         Ok(BodyTransform {
             bytes: automatic,

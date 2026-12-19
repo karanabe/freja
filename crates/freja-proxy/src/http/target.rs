@@ -1,6 +1,6 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, net::IpAddr};
 
-use freja_domain::{EndpointError, Port, TargetHost};
+use freja_domain::{EndpointError, Port, Protocol, RequestedTargetFacts, TargetHost};
 use http::Uri;
 
 /// Parsed absolute-form destination with a mandatory origin-form request URI.
@@ -94,6 +94,10 @@ impl TargetAuthority {
             port,
             authority: authority.as_str().to_owned(),
         })
+    }
+
+    pub(super) fn requested_from(&self, source_ip: IpAddr) -> RequestedTargetFacts {
+        RequestedTargetFacts::new(source_ip, self.host.clone(), self.port, Protocol::Http)
     }
 
     pub(super) const fn host(&self) -> &TargetHost {

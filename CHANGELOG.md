@@ -3,6 +3,13 @@
 All notable changes to Freja are documented here. The seven published crates
 share one version and are released together.
 
+## Unreleased
+
+### Changed
+
+- Shared HTTP policy checks, automatic hooks, body inspection and audit
+  publication across plain forwarding, intercepted HTTP and Repeat.
+
 ## 0.3.0
 
 ### Added

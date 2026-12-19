@@ -75,6 +75,8 @@ The first matching ACL rule wins at each stage. Destination guards operate indep
 
 Hyper 1.x owns HTTP state. Freja validates the target, regenerates `Host`, strips hop-by-hop fields, rejects ambiguous framing and streams bodies. `ForwardTarget` requires an origin-form URI. `TargetAuthority` validates host and port. Only an absent port gets a default. Empty, zero or out-of-range explicit ports fail before evaluation.
 
+Within `freja-proxy`, each `HttpExchange` carries the client IP, session ID and transaction ID. Plain forwarding, intercepted HTTP and Repeat share request and response ACLs, automatic hooks, bounded body inspection and audit publication. A denied response produces a block page for a live client and a `PolicyDenied` result for Repeat.
+
 - CONNECT requires upstream TCP before success. Hostname-allowlisted interception uses a protected CA, rcgen SAN certificates and a bounded host/ALPN cache. Freja authenticates upstream TLS with the selected `h2` or `http/1.1`. Hyper handles inner exchanges pinned to the CONNECT target through the ordinary policy and audit path.
 - Static TCP and SOCKS5 share authorization, bounded relay, inspection, hooks, metrics and shutdown. Constructors take `ProxyLimits` and proxy-owned TLS and capture settings. The optional Pingora 0.8.1 `ServerApp` adapter is compile-tested separately from the CLI lifecycle. [Engine boundaries](../engine-boundary/).
 - Only an attached TUI enables the private HTTP/1 ingress framer via `UiCaptureSettings`. It identifies lengths, chunked trailers, informational and close-delimited responses for Raw display. It cannot influence forwarding. Intercepted HTTP and local responses have semantic views only.

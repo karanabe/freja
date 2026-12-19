@@ -34,7 +34,7 @@ impl DataPlaneServices {
     pub(crate) async fn publish_decision(
         &self,
         context: freja_audit::AuditContext,
-        decision: Decision,
+        decision: &Decision,
         definition: (RuleDefinition<'_>, EnforcementMode),
         target: EvaluationTarget,
     ) -> Result<(), ProxyError> {
@@ -113,7 +113,7 @@ impl DataPlaneServices {
     pub(crate) async fn publish_inspection_decision(
         &self,
         context: freja_audit::AuditContext,
-        decision: Decision,
+        decision: &Decision,
         definition: (RuleDefinition<'_>, EnforcementMode),
         target: Option<&ResolvedTargetFacts>,
     ) -> Result<(), ProxyError> {

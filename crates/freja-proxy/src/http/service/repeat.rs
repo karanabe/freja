@@ -1,21 +1,10 @@
-use std::net::SocketAddr;
-
-use bytes::{Bytes, BytesMut};
-use freja_audit::{AuditEnvelope, AuditEvent, AuditHookStage, FlowOutcome};
-use freja_domain::{
-    Direction, EvaluationTarget, HookMode, HttpRequestFacts, HttpResponseFacts, HttpStatusCode,
-    InspectionMode, Protocol, ReplayFacts, RequestedTargetFacts, ResolvedTargetFacts, SessionId,
-    TransactionId,
+use freja_audit::{AuditEnvelope, AuditEvent, FlowOutcome};
+use freja_domain::{Direction, ResolvedTargetFacts, SessionId};
+use freja_policy::hook::{
+    HttpResponseSnapshot, RepeatFailureCategory, RepeatOutcome, RepeatRequest, RepeatResult,
+    WireBody, normalize_replaced_body_headers,
 };
-use freja_policy::{
-    PolicyFacts,
-    hook::{
-        HttpRequestHead, HttpResponseHead, HttpResponseSnapshot, RepeatFailureCategory,
-        RepeatOutcome, RepeatRequest, RepeatResult, apply_head_mutation,
-        normalize_replaced_body_headers,
-    },
-};
-use http::{HeaderValue, Method, Request, Response, Version, header};
+use http::{Method, Request, Response, Version, header};
 use http_body_util::BodyExt as _;
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -26,18 +15,13 @@ use tokio::{
 };
 
 use super::{
-    CollectError, ProxyBody,
-    body::{normalize_no_content_headers, response_has_no_content},
+    CollectError, DataPlaneServices, ForwardTarget, HttpExchange, ProxyBody, ProxyError,
+    ProxyLimits, ShutdownSignal, body::set_content_length, collect_bounded, full, headers,
+    response::ResponseError,
 };
 use crate::{
-    DataPlaneServices, ProxyError, ProxyLimits, ShutdownSignal,
-    destination::{audit_context, authorize_and_resolve, connect_any, record_action},
-    http::{
-        body::{collect_bounded, full},
-        headers,
-        target::{ForwardScheme, ForwardTarget},
-    },
-    inspection::FlowInspector,
+    http::target::ForwardScheme,
+    inspection::{BodyTransform, FlowInspector},
 };
 
 /// Sequential, tracked worker for bounded HTTP/1.1 repeat requests from the TUI.
@@ -104,55 +88,65 @@ impl HttpRepeatExecutor {
         mut shutdown: ShutdownSignal,
     ) -> Result<RepeatResult, ProxyError> {
         let session_id = SessionId::new();
-        let transaction_id = TransactionId::new();
+        let exchange = HttpExchange::new(
+            &self.services,
+            &self.limits,
+            command.source.source_ip,
+            session_id,
+        );
         let source_transaction_id = command.source.transaction_id;
-        let context = audit_context(session_id, Some(transaction_id), &self.services);
         self.services.publish_flow_opened(
             session_id,
-            command.source.source_ip.to_string(),
+            exchange.source_ip.to_string(),
             command.request.uri.to_string(),
         );
         self.services
             .publish(AuditEnvelope {
-                context,
+                context: exchange.audit_context(),
                 event: AuditEvent::HttpRepeatStarted {
                     source_session_id: command.source.session_id,
                     source_transaction_id,
                 },
             })
             .await?;
-        self.publish_request(session_id, transaction_id, &command)
-            .await?;
 
-        let outcome = match self
-            .perform(&command, session_id, transaction_id, &mut shutdown)
-            .await
-        {
+        let snapshot = command.request;
+        let request_bytes = u64::try_from(snapshot.body.bytes().len()).unwrap_or(u64::MAX);
+        let mut request = Request::new(snapshot.body);
+        *request.method_mut() = snapshot.method;
+        *request.uri_mut() = snapshot.uri;
+        *request.version_mut() = snapshot.version;
+        *request.headers_mut() = snapshot.headers;
+        exchange.observe_request(&request).await?;
+        if self.services.publishes_events() {
+            self.services.publish_wire_capture_unavailable(
+                session_id,
+                exchange.transaction_id,
+                Direction::HttpRequestBody,
+                "repeat requests retain semantic snapshots, not ingress wire bytes".to_owned(),
+            );
+        }
+
+        let outcome = match exchange.perform_repeat(request, &mut shutdown).await {
             Ok(response) => {
-                self.publish_response(session_id, transaction_id, &response)
+                exchange
+                    .observe_response(response.status, response.version, &response.headers)
                     .await?;
                 RepeatOutcome::Response(response)
             }
             Err(AttemptError::Category(category)) => RepeatOutcome::Failed(category),
-            Err(AttemptError::Proxy(error)) => {
-                if matches!(error, ProxyError::Audit(_)) {
-                    return Err(error);
-                }
-                RepeatOutcome::Failed(failure_category(&error))
+            Err(AttemptError::Proxy(error @ ProxyError::Audit(_))) => return Err(error),
+            Err(AttemptError::Proxy(error)) => RepeatOutcome::Failed(failure_category(&error)),
+        };
+        let (response_bytes, close_outcome) = match &outcome {
+            RepeatOutcome::Response(response) => {
+                (response.observed_body_bytes, FlowOutcome::Completed)
             }
-        };
-        let request_bytes = u64::try_from(command.request.body.bytes().len()).unwrap_or(u64::MAX);
-        let response_bytes = match &outcome {
-            RepeatOutcome::Response(response) => response.observed_body_bytes,
-            RepeatOutcome::Failed(_) => 0,
-        };
-        let close_outcome = match &outcome {
-            RepeatOutcome::Response(_) => FlowOutcome::Completed,
-            RepeatOutcome::Failed(category) => failure_outcome(*category),
+            RepeatOutcome::Failed(category) => (0, failure_outcome(*category)),
         };
         self.services
             .publish(AuditEnvelope {
-                context: audit_context(session_id, Some(transaction_id), &self.services),
+                context: exchange.audit_context(),
                 event: AuditEvent::FlowClosed {
                     client_to_upstream_bytes: request_bytes,
                     upstream_to_client_bytes: response_bytes,
@@ -165,355 +159,96 @@ impl HttpRepeatExecutor {
         Ok(RepeatResult {
             source_transaction_id,
             session_id,
-            transaction_id,
+            transaction_id: exchange.transaction_id,
             outcome,
         })
     }
+}
 
-    async fn publish_request(
+impl HttpExchange<'_> {
+    async fn perform_repeat(
         &self,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        command: &RepeatRequest,
-    ) -> Result<(), ProxyError> {
-        self.services.publish_http_event(
-            session_id,
-            transaction_id,
-            command.request.method.as_str().to_owned(),
-            command.request.uri.to_string(),
-            format!("{:?}", command.request.version),
-            headers::presentation_headers(&command.request.headers),
-        );
-        self.services.publish_wire_capture_unavailable(
-            session_id,
-            transaction_id,
-            Direction::HttpRequestBody,
-            "repeat requests retain semantic snapshots, not ingress wire bytes".to_owned(),
-        );
-        self.services
-            .publish(AuditEnvelope {
-                context: audit_context(session_id, Some(transaction_id), &self.services),
-                event: AuditEvent::HttpRequestObserved {
-                    method: command.request.method.as_str().to_owned(),
-                    target: command.request.uri.to_string(),
-                    headers: headers::audit_headers(&command.request.headers),
-                },
-            })
-            .await
-    }
-
-    async fn publish_response(
-        &self,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        response: &HttpResponseSnapshot,
-    ) -> Result<(), ProxyError> {
-        self.services.publish_http_response_event(
-            session_id,
-            transaction_id,
-            HttpStatusCode::new(response.status.as_u16()).map_err(ProxyError::InvalidHttpStatus)?,
-            format!("{:?}", response.version),
-            headers::presentation_headers(&response.headers),
-        );
-        self.services
-            .publish(AuditEnvelope {
-                context: audit_context(session_id, Some(transaction_id), &self.services),
-                event: AuditEvent::HttpResponseObserved {
-                    status: HttpStatusCode::new(response.status.as_u16())
-                        .map_err(ProxyError::InvalidHttpStatus)?,
-                    headers: headers::audit_headers(&response.headers),
-                },
-            })
-            .await
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn perform(
-        &self,
-        command: &RepeatRequest,
-        session_id: SessionId,
-        transaction_id: TransactionId,
+        mut request: Request<WireBody>,
         shutdown: &mut ShutdownSignal,
     ) -> Result<HttpResponseSnapshot, AttemptError> {
-        if command.request.version != Version::HTTP_11
-            || command.request.method == Method::CONNECT
-            || command.request.body.bytes().len() > self.limits.body_prefix_bytes
+        let invalid = || AttemptError::Category(RepeatFailureCategory::InvalidRequest);
+        if request.version() != Version::HTTP_11
+            || request.method() == Method::CONNECT
+            || request.body().bytes().len() > self.limits.body_prefix_bytes
         {
-            return Err(AttemptError::Category(
-                RepeatFailureCategory::InvalidRequest,
-            ));
+            return Err(invalid());
         }
-        headers::validate(&command.request.headers, self.limits.header_bytes)
-            .map_err(|_| AttemptError::Category(RepeatFailureCategory::InvalidRequest))?;
-        let (target, scheme) = ForwardTarget::from_repeat(&command.request.uri)
-            .map_err(|_| AttemptError::Category(RepeatFailureCategory::InvalidRequest))?;
-        if scheme == ForwardScheme::Https
-            && self.services.tls_interceptor().is_none_or(|interceptor| {
-                !interceptor.should_intercept(target.destination().host())
-            })
-        {
-            return Err(AttemptError::Category(RepeatFailureCategory::Tls));
-        }
-        let origin_uri = target.origin_uri().clone();
-        let policy_path = origin_uri
-            .path_and_query()
-            .map_or("/", |value| value.as_str())
-            .to_owned();
-        let mut headers = command.request.headers.clone();
-        headers::strip_hop_by_hop(&mut headers)
-            .map_err(|_| AttemptError::Category(RepeatFailureCategory::InvalidRequest))?;
-        regenerate_host(&mut headers, target.destination().authority())?;
-        let requested = RequestedTargetFacts::new(
-            command.source.source_ip,
-            target.destination().host().clone(),
-            target.destination().port(),
-            Protocol::Http,
-        );
-        let addresses = authorize_and_resolve(
-            &requested,
-            &self.services,
-            session_id,
-            Some(transaction_id),
-            self.limits.connect_timeout,
-            shutdown,
-        )
-        .await
-        .map_err(AttemptError::Proxy)?;
-        self.evaluate_request_policy(
-            &requested,
-            &addresses,
-            session_id,
-            transaction_id,
-            command.request.method.as_str(),
-            &policy_path,
-            &headers,
-        )
-        .await?;
-        let (upstream, selected_address) =
-            connect_any(&addresses, self.limits.connect_timeout, shutdown)
-                .await
-                .map_err(AttemptError::Proxy)?;
-
-        self.apply_request_head_hooks(
-            session_id,
-            transaction_id,
-            &command.request.method,
-            &origin_uri,
-            &mut headers,
-        )
-        .await?;
-        regenerate_host(&mut headers, target.destination().authority())?;
-        let body = self
-            .prepare_request_body(
-                session_id,
-                transaction_id,
-                command.request.body.bytes().clone(),
-                &mut headers,
-                &ResolvedTargetFacts::new(requested.clone(), selected_address.ip()),
-            )
-            .await?;
-        let mut request = Request::builder()
-            .method(command.request.method.clone())
-            .uri(origin_uri)
-            .version(Version::HTTP_11)
-            .body(full(body))
-            .map_err(|_| AttemptError::Category(RepeatFailureCategory::InvalidRequest))?;
-        *request.headers_mut() = headers;
-
-        match scheme {
-            ForwardScheme::Http => {
-                self.send_on(
-                    upstream,
-                    request,
-                    session_id,
-                    transaction_id,
-                    &requested,
-                    selected_address,
-                    shutdown,
-                )
-                .await
-            }
-            ForwardScheme::Https => {
-                let interceptor = self
-                    .services
+        headers::validate(request.headers(), self.limits.header_bytes).map_err(|_| invalid())?;
+        let (target, scheme) = ForwardTarget::from_repeat(request.uri()).map_err(|_| invalid())?;
+        let destination = target.destination();
+        let tls = match scheme {
+            ForwardScheme::Http => None,
+            ForwardScheme::Https => Some(
+                self.services
                     .tls_interceptor()
-                    .ok_or(AttemptError::Category(RepeatFailureCategory::Tls))?;
-                let tls = timeout(
-                    self.limits.connect_timeout,
-                    interceptor.connect_upstream(
-                        upstream,
-                        target.destination().host(),
-                        Some(b"http/1.1"),
-                    ),
-                )
-                .await
-                .map_err(|_| AttemptError::Category(RepeatFailureCategory::Tls))?
-                .map_err(ProxyError::Tls)
-                .map_err(AttemptError::Proxy)?;
-                self.send_on(
-                    tls,
-                    request,
-                    session_id,
-                    transaction_id,
-                    &requested,
-                    selected_address,
-                    shutdown,
-                )
-                .await
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn evaluate_request_policy(
-        &self,
-        requested: &RequestedTargetFacts,
-        addresses: &[SocketAddr],
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        method: &str,
-        path: &str,
-        request_headers: &http::HeaderMap,
-    ) -> Result<(), AttemptError> {
-        let snapshot = self.services.decision_snapshot();
-        let policy_headers = headers::policy_headers(request_headers);
-        let mut first_denial = None;
-        for address in addresses {
-            let facts = HttpRequestFacts::new(
-                ResolvedTargetFacts::new(requested.clone(), address.ip()),
-                method,
-                path,
-                policy_headers.clone(),
-            );
-            let context = audit_context(session_id, Some(transaction_id), &self.services);
-            self.services
-                .publish_replay_facts(context, ReplayFacts::HttpRequest(facts.clone()))
-                .await
-                .map_err(AttemptError::Proxy)?;
-            let (decision, definition) = snapshot
-                .policy()
-                .evaluate_with_definition(PolicyFacts::HttpRequest(&facts));
-            self.services
-                .publish_decision(
-                    context,
-                    decision.clone(),
-                    (definition, snapshot.enforcement()),
-                    EvaluationTarget::Resolved(facts.target().clone()),
-                )
-                .await
-                .map_err(AttemptError::Proxy)?;
-            if !snapshot.permits(&decision) && first_denial.is_none() {
-                first_denial = Some(decision);
-            }
-        }
-        if let Some(decision) = first_denial {
-            record_action(session_id, Some(transaction_id), &self.services, decision)
-                .await
-                .map_err(AttemptError::Proxy)?;
-            return Err(AttemptError::Category(RepeatFailureCategory::PolicyDenied));
-        }
-        Ok(())
-    }
-
-    async fn apply_request_head_hooks(
-        &self,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        method: &Method,
-        uri: &http::Uri,
-        request_headers: &mut http::HeaderMap,
-    ) -> Result<(), AttemptError> {
-        if self.services.hooks().mode() == HookMode::Disabled {
-            return Ok(());
-        }
-        let input = HttpRequestHead {
-            method: method.clone(),
-            uri: uri.clone(),
-            headers: request_headers.clone(),
+                    .filter(|interceptor| interceptor.should_intercept(destination.host()))
+                    .ok_or(AttemptError::Category(RepeatFailureCategory::Tls))?,
+            ),
         };
-        let result = self.services.hooks().request_head(&input).await;
-        self.services
-            .publish_hook_outcome(
-                audit_context(session_id, Some(transaction_id), &self.services),
-                AuditHookStage::HttpRequestHead,
-                result.is_ok(),
-            )
-            .await
-            .map_err(AttemptError::Proxy)?;
-        let plan = result
-            .map_err(ProxyError::Hook)
-            .map_err(AttemptError::Proxy)?;
-        apply_head_mutation(request_headers, &plan)
-            .map_err(ProxyError::HookMutation)
-            .map_err(AttemptError::Proxy)
-    }
+        headers::prepare_request(request.headers_mut(), destination.authority())
+            .map_err(|_| invalid())?;
+        *request.uri_mut() = target.origin_uri().clone();
+        let requested = destination.requested_from(self.source_ip);
+        let (upstream, address) = self.open_upstream(&requested, &request, shutdown).await?;
+        let resolved = ResolvedTargetFacts::new(requested, address.ip());
 
-    async fn prepare_request_body(
-        &self,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        bytes: Bytes,
-        request_headers: &mut http::HeaderMap,
-        target: &ResolvedTargetFacts,
-    ) -> Result<Bytes, AttemptError> {
-        let mut inspection = FlowInspector::new(
-            self.services.clone(),
-            session_id,
-            Some(transaction_id),
-            Protocol::Http,
-            self.limits.body_prefix_bytes,
-        )
-        .with_target(target.clone());
-        if !inspection
-            .permits(Direction::HttpRequestBody, &bytes)
-            .await
-            .map_err(AttemptError::Proxy)?
-        {
-            return Err(AttemptError::Category(RepeatFailureCategory::Inspection));
-        }
-        let transformed = inspection
-            .transform_http_body(
-                Direction::HttpRequestBody,
-                bytes,
-                self.limits.body_prefix_bytes,
-                true,
-            )
-            .await
-            .map_err(AttemptError::Proxy)?;
+        // Repeat already owns a complete bounded body. Run automatic hooks
+        // without returning the request to the interactive broker.
+        self.apply_request_head_hooks(&mut request).await?;
+        let (mut parts, body) = request.into_parts();
+        let transformed = self
+            .inspector(&resolved)
+            .preflight_http_body(Direction::HttpRequestBody, body.bytes().clone())
+            .await?
+            .ok_or(AttemptError::Category(RepeatFailureCategory::Inspection))?;
         if transformed.replaced {
-            normalize_replaced_body_headers(request_headers);
+            normalize_replaced_body_headers(&mut parts.headers);
         }
-        set_content_length(request_headers, transformed.bytes.len())?;
-        Ok(transformed.bytes)
+        set_content_length(&mut parts.headers, transformed.bytes.len() as u64);
+        let request = Request::from_parts(parts, full(transformed.bytes));
+
+        if let Some(interceptor) = tls {
+            let tls = timeout(
+                self.limits.connect_timeout,
+                interceptor.connect_upstream(upstream, destination.host(), Some(b"http/1.1")),
+            )
+            .await
+            .map_err(|_| AttemptError::Category(RepeatFailureCategory::Tls))?
+            .map_err(ProxyError::Tls)?;
+            self.send_repeat(tls, request, &resolved, shutdown).await
+        } else {
+            self.send_repeat(upstream, request, &resolved, shutdown)
+                .await
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send_on<Stream>(
+    async fn send_repeat<Stream>(
         &self,
         upstream: Stream,
         request: Request<ProxyBody>,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        requested: &RequestedTargetFacts,
-        selected_address: SocketAddr,
+        target: &ResolvedTargetFacts,
         shutdown: &mut ShutdownSignal,
     ) -> Result<HttpResponseSnapshot, AttemptError>
     where
         Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let request_method = request.method().clone();
-        let handshake = timeout(
+        let method = request.method().clone();
+        let (mut sender, connection) = timeout(
             self.limits.connect_timeout,
             http1::handshake::<_, ProxyBody>(TokioIo::new(upstream)),
         )
         .await
-        .map_err(|_| AttemptError::Category(RepeatFailureCategory::Upstream))?;
-        let (mut sender, connection) = handshake
-            .map_err(|source| ProxyError::UpstreamHttp {
-                stage: "repeat handshake",
-                source,
-            })
-            .map_err(AttemptError::Proxy)?;
+        .map_err(|_| ProxyError::UpstreamResponseTimedOut)?
+        .map_err(|source| ProxyError::UpstreamHttp {
+            stage: "repeat handshake",
+            source,
+        })?;
+
         let connection_task = tokio::spawn(async move {
             connection.await.map_err(|source| ProxyError::UpstreamHttp {
                 stage: "repeat connection",
@@ -533,17 +268,7 @@ impl HttpRepeatExecutor {
             }
         };
         let result = match response {
-            Ok(response) => {
-                self.process_response(
-                    response,
-                    session_id,
-                    transaction_id,
-                    requested,
-                    selected_address,
-                    &request_method,
-                )
-                .await
-            }
+            Ok(response) => self.repeat_response(response, target, &method).await,
             Err(error) => Err(error),
         };
         connection_task.abort();
@@ -551,249 +276,68 @@ impl HttpRepeatExecutor {
         result
     }
 
-    async fn process_response(
+    async fn repeat_response(
         &self,
-        mut response: Response<Incoming>,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        requested: &RequestedTargetFacts,
-        selected_address: SocketAddr,
-        request_method: &Method,
-    ) -> Result<HttpResponseSnapshot, AttemptError> {
-        headers::validate(response.headers(), self.limits.header_bytes)
-            .map_err(|_| AttemptError::Category(RepeatFailureCategory::Upstream))?;
-        self.evaluate_response_policy(
-            session_id,
-            transaction_id,
-            requested,
-            selected_address,
-            &response,
-        )
-        .await?;
-        self.apply_response_head_hooks(session_id, transaction_id, &mut response)
-            .await?;
-        headers::strip_hop_by_hop(response.headers_mut())
-            .map_err(|_| AttemptError::Category(RepeatFailureCategory::Upstream))?;
-        let (mut parts, body) = response.into_parts();
-        if response_has_no_content(request_method, parts.status) {
-            normalize_no_content_headers(request_method, parts.status, &mut parts.headers);
-            return Ok(HttpResponseSnapshot {
-                status: parts.status,
-                version: parts.version,
-                headers: parts.headers,
-                body: Vec::new(),
-                observed_body_bytes: 0,
-                body_truncated: false,
-            });
-        }
-        let inspection_target = ResolvedTargetFacts::new(requested.clone(), selected_address.ip());
-        let (body, observed_body_bytes, body_truncated, replaced) = match self
-            .services
-            .inspection_mode()
-        {
-            InspectionMode::Preflight => {
-                self.preflight_response_body(body, session_id, transaction_id, &inspection_target)
-                    .await?
-            }
-            InspectionMode::Streaming => {
-                self.streaming_response_body(
-                    body,
-                    session_id,
-                    transaction_id,
-                    &parts.headers,
-                    &inspection_target,
-                )
-                .await?
-            }
-        };
-        if replaced {
-            normalize_replaced_body_headers(&mut parts.headers);
-            set_content_length(
-                &mut parts.headers,
-                usize::try_from(observed_body_bytes).unwrap_or(usize::MAX),
-            )?;
-        }
-        Ok(HttpResponseSnapshot {
-            status: parts.status,
-            version: parts.version,
-            headers: parts.headers,
-            body,
-            observed_body_bytes,
-            body_truncated,
-        })
-    }
-
-    async fn evaluate_response_policy(
-        &self,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        requested: &RequestedTargetFacts,
-        selected_address: SocketAddr,
-        response: &Response<Incoming>,
-    ) -> Result<(), AttemptError> {
-        let snapshot = self.services.decision_snapshot();
-        let status = HttpStatusCode::new(response.status().as_u16())
-            .map_err(ProxyError::InvalidHttpStatus)
-            .map_err(AttemptError::Proxy)?;
-        let facts = HttpResponseFacts::new(
-            ResolvedTargetFacts::new(requested.clone(), selected_address.ip()),
-            status,
-            headers::policy_headers(response.headers()),
-        );
-        let context = audit_context(session_id, Some(transaction_id), &self.services);
-        self.services
-            .publish_replay_facts(context, ReplayFacts::HttpResponse(facts.clone()))
-            .await
-            .map_err(AttemptError::Proxy)?;
-        let (decision, definition) = snapshot
-            .policy()
-            .evaluate_with_definition(PolicyFacts::HttpResponse(&facts));
-        self.services
-            .publish_decision(
-                context,
-                decision.clone(),
-                (definition, snapshot.enforcement()),
-                EvaluationTarget::Resolved(facts.target().clone()),
-            )
-            .await
-            .map_err(AttemptError::Proxy)?;
-        if snapshot.permits(&decision) {
-            return Ok(());
-        }
-        record_action(session_id, Some(transaction_id), &self.services, decision)
-            .await
-            .map_err(AttemptError::Proxy)?;
-        Err(AttemptError::Category(RepeatFailureCategory::PolicyDenied))
-    }
-
-    async fn apply_response_head_hooks(
-        &self,
-        session_id: SessionId,
-        transaction_id: TransactionId,
-        response: &mut Response<Incoming>,
-    ) -> Result<(), AttemptError> {
-        if self.services.hooks().mode() == HookMode::Disabled {
-            return Ok(());
-        }
-        let input = HttpResponseHead {
-            status: response.status(),
-            headers: response.headers().clone(),
-        };
-        let result = self.services.hooks().response_head(&input).await;
-        self.services
-            .publish_hook_outcome(
-                audit_context(session_id, Some(transaction_id), &self.services),
-                AuditHookStage::HttpResponseHead,
-                result.is_ok(),
-            )
-            .await
-            .map_err(AttemptError::Proxy)?;
-        let plan = result
-            .map_err(ProxyError::Hook)
-            .map_err(AttemptError::Proxy)?;
-        apply_head_mutation(response.headers_mut(), &plan)
-            .map_err(ProxyError::HookMutation)
-            .map_err(AttemptError::Proxy)
-    }
-
-    async fn preflight_response_body(
-        &self,
-        body: Incoming,
-        session_id: SessionId,
-        transaction_id: TransactionId,
+        response: Response<Incoming>,
         target: &ResolvedTargetFacts,
-    ) -> Result<(Vec<u8>, u64, bool, bool), AttemptError> {
-        let bytes = collect_bounded(
-            body,
+        method: &Method,
+    ) -> Result<HttpResponseSnapshot, AttemptError> {
+        let (parts, body) = self.prepare_response(response, target, method).await?;
+        let maximum = self.services.ui_capture_settings().map_or(
             self.limits.body_prefix_bytes,
-            self.limits.read_timeout,
-        )
-        .await
-        .map_err(|error| match error {
-            CollectError::Hyper(source) => AttemptError::Proxy(ProxyError::UpstreamHttp {
-                stage: "repeat response body",
-                source,
-            }),
-            CollectError::ReadTimedOut => AttemptError::Category(RepeatFailureCategory::Upstream),
-            CollectError::LimitExceeded { .. } => {
-                AttemptError::Category(RepeatFailureCategory::Inspection)
+            crate::UiCaptureSettings::content_bytes,
+        );
+        let mut retained = RetainedBody::new(maximum);
+        if let Some(body) = body {
+            let mut inspection = self.inspector(target);
+            if inspection.uses_preflight() {
+                let bytes = collect_bounded(
+                    body,
+                    self.limits.body_prefix_bytes,
+                    self.limits.read_timeout,
+                )
+                .await?;
+                let transformed = inspection
+                    .preflight_http_body(Direction::HttpResponseBody, bytes)
+                    .await?
+                    .ok_or(AttemptError::Category(RepeatFailureCategory::Inspection))?;
+                retained.record(&transformed);
+            } else {
+                self.stream_repeat_response(body, inspection, &parts.headers, &mut retained)
+                    .await?;
             }
-        })?;
-        let mut inspection = FlowInspector::new(
-            self.services.clone(),
-            session_id,
-            Some(transaction_id),
-            Protocol::Http,
-            self.limits.body_prefix_bytes,
-        )
-        .with_target(target.clone());
-        if !inspection
-            .permits(Direction::HttpResponseBody, &bytes)
-            .await
-            .map_err(AttemptError::Proxy)?
-        {
-            return Err(AttemptError::Category(RepeatFailureCategory::Inspection));
         }
-        let transformed = inspection
-            .transform_http_body(
-                Direction::HttpResponseBody,
-                bytes,
-                self.limits.body_prefix_bytes,
-                true,
-            )
-            .await
-            .map_err(AttemptError::Proxy)?;
-        let observed = u64::try_from(transformed.bytes.len()).unwrap_or(u64::MAX);
-        let (body, truncated) =
-            retain_prefix(&transformed.bytes, self.ui_content_bytes(), observed);
-        Ok((body, observed, truncated, transformed.replaced))
+        Ok(retained.into_snapshot(parts))
     }
 
-    async fn streaming_response_body(
+    async fn stream_repeat_response(
         &self,
         mut body: Incoming,
-        session_id: SessionId,
-        transaction_id: TransactionId,
+        mut inspection: FlowInspector,
         response_headers: &http::HeaderMap,
-        target: &ResolvedTargetFacts,
-    ) -> Result<(Vec<u8>, u64, bool, bool), AttemptError> {
-        let mut inspection = FlowInspector::new(
-            self.services.clone(),
-            session_id,
-            Some(transaction_id),
-            Protocol::Http,
-            self.limits.body_prefix_bytes,
-        )
-        .with_target(target.clone());
-        let body_may_change = self.services.hooks().may_mutate_response_body();
+        retained: &mut RetainedBody,
+    ) -> Result<(), AttemptError> {
         let decoded_replacement_allowed = !response_headers.contains_key(header::CONTENT_ENCODING);
-        if body_may_change && !decoded_replacement_allowed {
+        if self.services.hooks().may_mutate_response_body() && !decoded_replacement_allowed {
             return Err(AttemptError::Category(RepeatFailureCategory::Inspection));
         }
-        let maximum = self.ui_content_bytes();
-        let mut retained = BytesMut::new();
-        let mut observed = 0_u64;
-        let mut replaced = false;
         loop {
             let frame = timeout(self.limits.read_timeout, body.frame())
                 .await
-                .map_err(|_| AttemptError::Category(RepeatFailureCategory::Upstream))?;
+                .map_err(|_| ProxyError::UpstreamResponseTimedOut)?;
             let Some(frame) = frame else {
                 break;
             };
-            let frame = frame
-                .map_err(|source| ProxyError::UpstreamHttp {
-                    stage: "repeat response body",
-                    source,
-                })
-                .map_err(AttemptError::Proxy)?;
+            let frame = frame.map_err(|source| ProxyError::UpstreamHttp {
+                stage: "repeat response body",
+                source,
+            })?;
             let Ok(data) = frame.into_data() else {
                 continue;
             };
             if !inspection
                 .permits(Direction::HttpResponseBody, &data)
-                .await
-                .map_err(AttemptError::Proxy)?
+                .await?
             {
                 return Err(AttemptError::Category(RepeatFailureCategory::Inspection));
             }
@@ -801,27 +345,56 @@ impl HttpRepeatExecutor {
                 .transform_http_body(
                     Direction::HttpResponseBody,
                     data,
-                    self.limits.body_prefix_bytes,
                     decoded_replacement_allowed,
                 )
-                .await
-                .map_err(AttemptError::Proxy)?;
-            replaced |= transformed.replaced;
-            observed =
-                observed.saturating_add(u64::try_from(transformed.bytes.len()).unwrap_or(u64::MAX));
-            let remaining = maximum.saturating_sub(retained.len());
-            retained
-                .extend_from_slice(&transformed.bytes[..remaining.min(transformed.bytes.len())]);
+                .await?;
+            retained.record(&transformed);
         }
-        let truncated = observed > u64::try_from(retained.len()).unwrap_or(u64::MAX);
-        Ok((retained.to_vec(), observed, truncated, replaced))
+        Ok(())
+    }
+}
+
+/// Count every transformed byte but only retain the UI prefix.
+struct RetainedBody {
+    maximum: usize,
+    bytes: Vec<u8>,
+    observed: u64,
+    replaced: bool,
+}
+
+impl RetainedBody {
+    fn new(maximum: usize) -> Self {
+        Self {
+            maximum,
+            bytes: Vec::new(),
+            observed: 0,
+            replaced: false,
+        }
     }
 
-    fn ui_content_bytes(&self) -> usize {
-        self.services.ui_capture_settings().map_or(
-            self.limits.body_prefix_bytes,
-            crate::UiCaptureSettings::content_bytes,
-        )
+    fn record(&mut self, transformed: &BodyTransform) {
+        self.replaced |= transformed.replaced;
+        self.observed = self
+            .observed
+            .saturating_add(u64::try_from(transformed.bytes.len()).unwrap_or(u64::MAX));
+        let remaining = self.maximum.saturating_sub(self.bytes.len());
+        self.bytes
+            .extend_from_slice(&transformed.bytes[..remaining.min(transformed.bytes.len())]);
+    }
+
+    fn into_snapshot(self, mut parts: http::response::Parts) -> HttpResponseSnapshot {
+        if self.replaced {
+            normalize_replaced_body_headers(&mut parts.headers);
+            set_content_length(&mut parts.headers, self.observed);
+        }
+        HttpResponseSnapshot {
+            status: parts.status,
+            version: parts.version,
+            headers: parts.headers,
+            body_truncated: self.observed > self.bytes.len() as u64,
+            body: self.bytes,
+            observed_body_bytes: self.observed,
+        }
     }
 }
 
@@ -831,26 +404,32 @@ enum AttemptError {
     Proxy(ProxyError),
 }
 
-fn regenerate_host(headers: &mut http::HeaderMap, authority: &str) -> Result<(), AttemptError> {
-    let value = HeaderValue::from_str(authority)
-        .map_err(|_| AttemptError::Category(RepeatFailureCategory::InvalidRequest))?;
-    headers.insert(header::HOST, value);
-    Ok(())
+impl From<ProxyError> for AttemptError {
+    fn from(error: ProxyError) -> Self {
+        Self::Proxy(error)
+    }
 }
 
-fn set_content_length(headers: &mut http::HeaderMap, length: usize) -> Result<(), AttemptError> {
-    headers.remove(header::TRANSFER_ENCODING);
-    headers.remove(header::TRAILER);
-    let value = HeaderValue::from_str(&length.to_string())
-        .map_err(|_| AttemptError::Category(RepeatFailureCategory::Internal))?;
-    headers.insert(header::CONTENT_LENGTH, value);
-    Ok(())
+impl From<ResponseError> for AttemptError {
+    fn from(error: ResponseError) -> Self {
+        match error {
+            ResponseError::Headers(_) => Self::Category(RepeatFailureCategory::Upstream),
+            ResponseError::Proxy(error) => Self::Proxy(error),
+        }
+    }
 }
 
-fn retain_prefix(bytes: &[u8], maximum: usize, observed: u64) -> (Vec<u8>, bool) {
-    let retained = bytes[..maximum.min(bytes.len())].to_vec();
-    let truncated = observed > u64::try_from(retained.len()).unwrap_or(u64::MAX);
-    (retained, truncated)
+impl From<CollectError> for AttemptError {
+    fn from(error: CollectError) -> Self {
+        match error {
+            CollectError::Hyper(source) => Self::Proxy(ProxyError::UpstreamHttp {
+                stage: "repeat response body",
+                source,
+            }),
+            CollectError::ReadTimedOut => Self::Category(RepeatFailureCategory::Upstream),
+            CollectError::LimitExceeded { .. } => Self::Category(RepeatFailureCategory::Inspection),
+        }
+    }
 }
 
 const fn failure_category(error: &ProxyError) -> RepeatFailureCategory {
@@ -901,5 +480,34 @@ const fn failure_outcome(category: RepeatFailureCategory) -> FlowOutcome {
         RepeatFailureCategory::Audit => FlowOutcome::RepeatAuditFailed,
         RepeatFailureCategory::Shutdown => FlowOutcome::RepeatShutdown,
         RepeatFailureCategory::Internal => FlowOutcome::RepeatInternalFailure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BodyTransform, RetainedBody};
+    use http::{Response, header};
+
+    #[test]
+    fn repeat_counts_mutations_beyond_the_retained_prefix() {
+        let mut retained = RetainedBody::new(4);
+        for (bytes, replaced) in [("ab", false), ("cde", false), ("fghi", true), ("j", false)] {
+            retained.record(&BodyTransform {
+                bytes: bytes.into(),
+                replaced,
+            });
+        }
+        let (parts, ()) = Response::builder()
+            .header(header::CONTENT_LENGTH, 7)
+            .header(header::ETAG, "original")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let snapshot = retained.into_snapshot(parts);
+        assert_eq!(snapshot.body, b"abcd");
+        assert!(snapshot.body_truncated);
+        assert_eq!(snapshot.observed_body_bytes, 10);
+        assert_eq!(snapshot.headers[header::CONTENT_LENGTH], "10");
+        assert!(!snapshot.headers.contains_key(header::ETAG));
     }
 }

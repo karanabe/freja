@@ -1,9 +1,47 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use freja_domain::ProxyAuthentication;
-use http::{HeaderValue, Response, StatusCode, header};
+use freja_domain::{ProxyAuthentication, ResolvedTargetFacts};
+use http::{HeaderValue, Method, Response, StatusCode, header, response::Parts};
+use hyper::body::Incoming;
 use sha2::{Digest as _, Sha256};
 
-use super::{ProxyBody, ProxyError, full};
+use super::{
+    HttpExchange, ProxyBody, ProxyError,
+    body::{normalize_no_content_headers, response_has_no_content},
+    full, headers,
+};
+
+pub(super) enum ResponseError {
+    Headers(headers::HeaderError),
+    Proxy(ProxyError),
+}
+
+impl HttpExchange<'_> {
+    /// Evaluate the original response before hooks and hop-by-hop removal.
+    /// A bodyless response must skip both inspection and body hooks.
+    pub(super) async fn prepare_response(
+        &self,
+        mut response: Response<Incoming>,
+        target: &ResolvedTargetFacts,
+        method: &Method,
+    ) -> Result<(Parts, Option<Incoming>), ResponseError> {
+        headers::validate(response.headers(), self.limits.header_bytes)
+            .map_err(ResponseError::Headers)?;
+        self.authorize_response(target, &response)
+            .await
+            .map_err(ResponseError::Proxy)?;
+        self.apply_response_head_hooks(&mut response)
+            .await
+            .map_err(ResponseError::Proxy)?;
+        headers::strip_hop_by_hop(response.headers_mut()).map_err(ResponseError::Headers)?;
+        let (mut parts, body) = response.into_parts();
+        if response_has_no_content(method, parts.status) {
+            normalize_no_content_headers(method, parts.status, &mut parts.headers);
+            Ok((parts, None))
+        } else {
+            Ok((parts, Some(body)))
+        }
+    }
+}
 
 pub(super) fn response_for_error(error: ProxyError) -> Result<Response<ProxyBody>, ProxyError> {
     match error {

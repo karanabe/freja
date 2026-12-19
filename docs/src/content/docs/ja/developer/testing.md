@@ -38,7 +38,8 @@ cargo check --manifest-path fuzz/Cargo.toml --bins
 | `freja-policy` | 最初に一致したルールと根拠、接続先の保護、分割パターン、変更の型、期限、同時停止数 |
 | `freja-audit` | ハッシュ計算前のマスキング、連番とハッシュの連鎖、署名の改変検出 |
 | `freja-proxy/tests/http_forward.rs` | 絶対 URL、メッセージ境界、CONNECT、認証、応答ポリシー、検査、フック、再読み込み |
-| 同じ HTTP の結合テスト | TLS 復号後の HTTP/1.1 と HTTP/2、証明書固定による失敗、平文と TLS の再送時の新しい ID と一時停止の有無、平文 HTTP/1 の受信データ |
+| 同じ HTTP の結合テスト | TLS 復号後の HTTP/1.1 と HTTP/2、証明書固定による失敗、平文 HTTP/1 の受信データ |
+| `http_forward/repeat.rs` | HTTP/1.1 の再送時に新しい ID が付き再び一時停止しないこと、上流 TLS の認証、接続前のリクエスト拒否、応答拒否、変更後の本文の保持上限 |
 | `tcp_static.rs` / `socks_forward.rs` | 中継、名前解決後の再評価、転送先変更、上限、認証 |
 | CLI | 同梱設定の検証、監査の上書き防止、公開鍵を指定した再評価、Cargo メタデータによる依存方向と Pingora の隔離 |
 | UI | ratatui のテスト用画面での分割、拡大、判断、再送、編集、終了、制御文字の処理、キュー飽和時の動作 |

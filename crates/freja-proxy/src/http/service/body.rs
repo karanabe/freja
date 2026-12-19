@@ -1,5 +1,8 @@
-use freja_domain::{
-    Direction, HookMode, InspectionMode, Protocol, ResolvedTargetFacts, TransactionId,
+use bytes::Bytes;
+use freja_domain::{Direction, HookMode, Protocol, ResolvedTargetFacts};
+use freja_policy::hook::{
+    BodyMutationPlan, HttpRequestSnapshot, InteractiveDecision, WireBody, apply_body_mutation,
+    apply_head_mutation, apply_http_mutation, normalize_replaced_body_headers,
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt as _;
@@ -7,155 +10,29 @@ use hyper::body::Incoming;
 use tokio::sync::mpsc;
 
 use super::{
-    BodyError, BodyFrame, BodyTransform, CollectError, FlowInspector, HttpService, ProxyBody,
+    BodyError, BodyFrame, CollectError, FlowInspector, HttpExchange, HttpService, ProxyBody,
     ProxyError, ShutdownSignal, channel, collect_bounded, full, response::text_response,
 };
-use freja_policy::hook::{
-    BodyMutationPlan, HttpRequestSnapshot, InteractiveDecision, WireBody, apply_body_mutation,
-    apply_head_mutation, apply_http_mutation, normalize_replaced_body_headers,
-};
 
-impl HttpService {
-    pub(super) async fn prepare_request_body(
-        &self,
-        request: Request<Incoming>,
-        transaction_id: TransactionId,
-        interactive_uri: Option<http::Uri>,
-        target: &ResolvedTargetFacts,
-    ) -> Result<Result<Request<ProxyBody>, Response<ProxyBody>>, ProxyError> {
-        if self.services.hooks().mode() == HookMode::Interactive {
-            return self
-                .prepare_interactive_request(request, transaction_id, interactive_uri, target)
-                .await;
-        }
-        let (mut parts, body) = request.into_parts();
-        match self.services.inspection_mode() {
-            InspectionMode::Preflight => {
-                let bytes = match collect_bounded(
-                    body,
-                    self.limits.body_prefix_bytes,
-                    self.limits.read_timeout,
-                )
-                .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(CollectError::LimitExceeded { .. }) => {
-                        return Ok(Err(text_response(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "request body exceeds preflight limit\n",
-                        )));
-                    }
-                    Err(CollectError::Hyper(_)) => {
-                        return Ok(Err(text_response(
-                            StatusCode::BAD_REQUEST,
-                            "request body stream failed\n",
-                        )));
-                    }
-                    Err(CollectError::ReadTimedOut) => {
-                        return Ok(Err(text_response(
-                            StatusCode::REQUEST_TIMEOUT,
-                            "request body read timed out\n",
-                        )));
-                    }
-                };
-                if !self
-                    .inspect_preflight(transaction_id, Direction::HttpRequestBody, &bytes, target)
-                    .await?
-                {
-                    return Ok(Err(block_page()));
-                }
-                let transformed = self
-                    .transform_preflight_body(transaction_id, Direction::HttpRequestBody, bytes)
-                    .await?;
-                if transformed.replaced {
-                    normalize_replaced_body_headers(&mut parts.headers);
-                }
-                set_content_length(&mut parts.headers, transformed.bytes.len());
-                Ok(Ok(Request::from_parts(parts, full(transformed.bytes))))
-            }
-            InspectionMode::Streaming => {
-                let body_may_change = self.services.hooks().may_mutate_request_body();
-                let decoded_replacement_allowed =
-                    !parts.headers.contains_key(header::CONTENT_ENCODING);
-                if body_may_change && !decoded_replacement_allowed {
-                    return Ok(Err(text_response(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "content-encoded body hooks require preflight mode\n",
-                    )));
-                }
-                if body_may_change {
-                    normalize_replaced_body_headers(&mut parts.headers);
-                }
-                remove_body_length_for_streaming_hooks(&mut parts.headers, body_may_change);
-                let body = self
-                    .start_streaming_inspection(
-                        body,
-                        transaction_id,
-                        Direction::HttpRequestBody,
-                        decoded_replacement_allowed,
-                        body_may_change,
-                        target,
-                    )
-                    .await?;
-                Ok(Ok(Request::from_parts(parts, body)))
-            }
-        }
+impl HttpExchange<'_> {
+    /// The scanner and its mode must use the same snapshot across a reload.
+    pub(super) fn inspector(&self, target: &ResolvedTargetFacts) -> FlowInspector {
+        FlowInspector::new(
+            self.services.clone(),
+            self.session_id,
+            Some(self.transaction_id),
+            Protocol::Http,
+            self.limits.body_prefix_bytes,
+        )
+        .with_target(target.clone())
     }
 
-    async fn prepare_interactive_request(
+    async fn pause_request(
         &self,
-        request: Request<Incoming>,
-        transaction_id: TransactionId,
+        parts: &mut http::request::Parts,
         interactive_uri: Option<http::Uri>,
-        target: &ResolvedTargetFacts,
-    ) -> Result<Result<Request<ProxyBody>, Response<ProxyBody>>, ProxyError> {
-        let (mut parts, body) = request.into_parts();
-        let original = match collect_bounded(
-            body,
-            self.limits.body_prefix_bytes,
-            self.limits.read_timeout,
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(CollectError::LimitExceeded { .. }) => {
-                return Ok(Err(text_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds interactive limit\n",
-                )));
-            }
-            Err(CollectError::Hyper(_)) => {
-                return Ok(Err(text_response(
-                    StatusCode::BAD_REQUEST,
-                    "request body stream failed\n",
-                )));
-            }
-            Err(CollectError::ReadTimedOut) => {
-                return Ok(Err(text_response(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "request body read timed out\n",
-                )));
-            }
-        };
-        if !self
-            .inspect_preflight(
-                transaction_id,
-                Direction::HttpRequestBody,
-                &original,
-                target,
-            )
-            .await?
-        {
-            return Ok(Err(block_page()));
-        }
-        let transformed = self
-            .transform_preflight_body(transaction_id, Direction::HttpRequestBody, original)
-            .await?;
-        let mut body = transformed.bytes;
-        if transformed.replaced {
-            normalize_replaced_body_headers(&mut parts.headers);
-        }
-        let context = super::audit_context(self.session_id, Some(transaction_id), &self.services);
+        mut body: Bytes,
+    ) -> Result<Bytes, ProxyError> {
         let snapshot = HttpRequestSnapshot {
             method: parts.method.clone(),
             uri: interactive_uri.unwrap_or_else(|| parts.uri.clone()),
@@ -167,7 +44,12 @@ impl HttpService {
         };
         match self
             .services
-            .interactive_http_request(context, self.peer.ip(), transaction_id, snapshot)
+            .interactive_http_request(
+                self.audit_context(),
+                self.source_ip,
+                self.transaction_id,
+                snapshot,
+            )
             .await?
         {
             Some(InteractiveDecision::EditHeaders(plan)) => {
@@ -198,64 +80,115 @@ impl HttpService {
             Some(InteractiveDecision::Continue | InteractiveDecision::CancelModification)
             | None => {}
         }
-        set_content_length(&mut parts.headers, body.len());
-        Ok(Ok(Request::from_parts(parts, full(body))))
+        Ok(body)
     }
+}
 
-    pub(super) async fn inspect_preflight(
+/// A local response ends the exchange before any request bytes are sent upstream.
+pub(super) enum RequestDisposition {
+    Forward(Request<ProxyBody>),
+    Respond(Response<ProxyBody>),
+}
+
+impl HttpService {
+    pub(super) async fn prepare_request_body(
         &self,
-        transaction_id: TransactionId,
-        direction: Direction,
-        bytes: &[u8],
+        request: Request<Incoming>,
+        exchange: &HttpExchange<'_>,
+        interactive_uri: Option<http::Uri>,
         target: &ResolvedTargetFacts,
-    ) -> Result<bool, ProxyError> {
-        let mut inspection = FlowInspector::new(
-            self.services.clone(),
-            self.session_id,
-            Some(transaction_id),
-            Protocol::Http,
-            self.limits.body_prefix_bytes,
-        )
-        .with_target(target.clone());
-        inspection.permits(direction, bytes).await
-    }
+    ) -> Result<RequestDisposition, ProxyError> {
+        let interactive = self.services.hooks().mode() == HookMode::Interactive;
+        let mut inspection = exchange.inspector(target);
+        let (mut parts, body) = request.into_parts();
+        if !interactive && !inspection.uses_preflight() {
+            let body_may_change = self.services.hooks().may_mutate_request_body();
+            let decoded_replacement_allowed = !parts.headers.contains_key(header::CONTENT_ENCODING);
+            if body_may_change && !decoded_replacement_allowed {
+                return Ok(RequestDisposition::Respond(text_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "content-encoded body hooks require preflight mode\n",
+                )));
+            }
+            prepare_streaming_headers(&mut parts.headers, body_may_change);
+            let body = self
+                .start_streaming_inspection(
+                    body,
+                    inspection,
+                    Direction::HttpRequestBody,
+                    decoded_replacement_allowed,
+                    body_may_change,
+                )
+                .await?;
+            return Ok(RequestDisposition::Forward(Request::from_parts(
+                parts, body,
+            )));
+        }
 
-    pub(super) async fn transform_preflight_body(
-        &self,
-        transaction_id: TransactionId,
-        direction: Direction,
-        bytes: bytes::Bytes,
-    ) -> Result<BodyTransform, ProxyError> {
-        let inspection = FlowInspector::new(
-            self.services.clone(),
-            self.session_id,
-            Some(transaction_id),
-            Protocol::Http,
+        let original = match collect_bounded(
+            body,
             self.limits.body_prefix_bytes,
-        );
-        inspection
-            .transform_http_body(direction, bytes, self.limits.body_prefix_bytes, true)
-            .await
+            self.limits.read_timeout,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(CollectError::LimitExceeded { .. }) => {
+                let message = if interactive {
+                    "request body exceeds interactive limit\n"
+                } else {
+                    "request body exceeds preflight limit\n"
+                };
+                return Ok(RequestDisposition::Respond(text_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    message,
+                )));
+            }
+            Err(CollectError::Hyper(_)) => {
+                return Ok(RequestDisposition::Respond(text_response(
+                    StatusCode::BAD_REQUEST,
+                    "request body stream failed\n",
+                )));
+            }
+            Err(CollectError::ReadTimedOut) => {
+                return Ok(RequestDisposition::Respond(text_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body read timed out\n",
+                )));
+            }
+        };
+        let Some(transformed) = inspection
+            .preflight_http_body(Direction::HttpRequestBody, original)
+            .await?
+        else {
+            return Ok(RequestDisposition::Respond(block_page()));
+        };
+        if transformed.replaced {
+            normalize_replaced_body_headers(&mut parts.headers);
+        }
+        let body = if interactive {
+            exchange
+                .pause_request(&mut parts, interactive_uri, transformed.bytes)
+                .await?
+        } else {
+            transformed.bytes
+        };
+        set_content_length(&mut parts.headers, body.len() as u64);
+        Ok(RequestDisposition::Forward(Request::from_parts(
+            parts,
+            full(body),
+        )))
     }
 
     pub(super) async fn start_streaming_inspection(
         &self,
         body: Incoming,
-        transaction_id: TransactionId,
+        inspection: FlowInspector,
         direction: Direction,
         decoded_replacement_allowed: bool,
         body_may_change: bool,
-        target: &ResolvedTargetFacts,
     ) -> Result<ProxyBody, ProxyError> {
         let (sender, inspected) = channel(8);
-        let inspection = FlowInspector::new(
-            self.services.clone(),
-            self.session_id,
-            Some(transaction_id),
-            Protocol::Http,
-            self.limits.body_prefix_bytes,
-        )
-        .with_target(target.clone());
         let handle = tokio::spawn(pump_inspected_body(
             body,
             sender,
@@ -352,12 +285,7 @@ async fn pump_inspected_body(
             inspected_bytes = inspected_bytes.saturating_add(inspect_count);
         }
         let transformed = match inspection
-            .transform_http_body(
-                direction,
-                data,
-                maximum_inspected_bytes,
-                decoded_replacement_allowed,
-            )
+            .transform_http_body(direction, data, decoded_replacement_allowed)
             .await
         {
             Ok(data) => data,
@@ -394,19 +322,15 @@ async fn send_body_frame(
     }
 }
 
-pub(super) fn set_content_length(headers: &mut http::HeaderMap, length: usize) {
+pub(super) fn set_content_length(headers: &mut http::HeaderMap, length: u64) {
     headers.remove(header::TRANSFER_ENCODING);
     headers.remove(header::TRAILER);
-    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, value);
-    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
 }
 
-pub(super) fn remove_body_length_for_streaming_hooks(
-    headers: &mut http::HeaderMap,
-    body_may_change: bool,
-) {
+pub(super) fn prepare_streaming_headers(headers: &mut http::HeaderMap, body_may_change: bool) {
     if body_may_change {
+        normalize_replaced_body_headers(headers);
         headers.remove(header::CONTENT_LENGTH);
         headers.remove(header::TRANSFER_ENCODING);
     }

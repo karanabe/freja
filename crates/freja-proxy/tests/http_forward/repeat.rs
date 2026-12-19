@@ -1,3 +1,6 @@
+use freja_domain::PolicyStage;
+use freja_policy::hook::{HttpResponseBodyHook, RepeatFailureCategory, RepeatResult};
+
 use super::*;
 
 #[tokio::test]
@@ -124,47 +127,178 @@ async fn https_repeat_uses_interception_allowlist_and_authenticated_http1_tls() 
     let services = services
         .with_tls_interceptor(interceptor)
         .with_ui_capture(UiCaptureSettings::new(16, 2).unwrap());
+    let command = get_request(format!("https://localhost:{}/through-freja", origin.port()));
+    let result = repeat_once(services, command).await;
+    let RepeatOutcome::Response(response) = result.outcome else {
+        panic!("HTTPS repeat should return a response");
+    };
+    assert_eq!(response.status, http::StatusCode::OK);
+    assert_eq!(response.body, b"h1-ok");
+    origin_task.await.unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn repeat_checks_normalized_request_before_connecting() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let (services, mut audit) = services(
+        vec![deny_header("host", &origin.to_string())],
+        local_access(),
+    );
+    let mut command = get_request(format!("http://{origin}/check?value=1"));
+    command
+        .request
+        .headers
+        .insert(http::header::HOST, "ignored.invalid".parse().unwrap());
+    let result = repeat_once(services, command).await;
+    let events = collect_events(&mut audit);
+    assert_policy_denial(&result, &events, PolicyStage::HttpRequest);
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        AuditEvent::ReplayFactsObserved { facts: ReplayFacts::HttpRequest(facts) }
+            if facts.path() == "/check?value=1"
+    )));
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn repeat_rejects_denied_response_before_retaining_content() {
+    let (origin, observed, task) = spawn_origin().await;
+    let (services, mut audit) = services(vec![deny_header("x-upstream", "yes")], local_access());
+    let result = repeat_once(services, get_request(format!("http://{origin}/"))).await;
+    assert!(observed.await.unwrap().starts_with("GET / HTTP/1.1"));
+    task.await.unwrap();
+    let events = collect_events(&mut audit);
+    assert_policy_denial(&result, &events, PolicyStage::HttpResponse);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.event, AuditEvent::HttpResponseObserved { .. }))
+    );
+}
+
+struct ReplaceResponse;
+
+impl HttpResponseBodyHook for ReplaceResponse {
+    fn call<'a>(&'a self, input: &'a WireBody) -> HookFuture<'a, BodyMutationPlan> {
+        assert_eq!(input.bytes().as_ref(), b"hello");
+        Box::pin(async { Ok(BodyMutationPlan::Replace(DecodedBody::new("replaced"))) })
+    }
+}
+
+#[tokio::test]
+async fn repeat_preflight_counts_the_full_replacement_before_ui_truncation() {
+    let (origin, task) = spawn_fixed_origin(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"original\"\r\n\r\nhello",
+    )
+    .await;
+    let (services, mut audit) =
+        inspected_services(Direction::HttpResponseBody, EnforcementMode::Enforce);
+    let mut hooks = HookRegistry::default();
+    hooks.register_response_body(Arc::new(ReplaceResponse));
+    let services = services
+        .with_hooks(HookRunner::new(
+            HookMode::Automatic,
+            hooks,
+            Duration::from_secs(1),
+            HookFailurePolicy::FailClosed,
+        ))
+        .with_ui_capture(UiCaptureSettings::new(3, 2).unwrap());
+    let result = repeat_once(services, get_request(format!("http://{origin}/"))).await;
+    task.await.unwrap();
+    let RepeatOutcome::Response(response) = result.outcome else {
+        panic!("expected a transformed response");
+    };
+    assert_eq!(response.body, b"rep");
+    assert_eq!(response.observed_body_bytes, 8);
+    assert!(response.body_truncated);
+    assert_eq!(response.headers[http::header::CONTENT_LENGTH], "8");
+    assert!(!response.headers.contains_key(http::header::ETAG));
+    assert!(collect_events(&mut audit).iter().any(|event| matches!(
+        event.event,
+        AuditEvent::FlowClosed {
+            upstream_to_client_bytes: 8,
+            outcome: FlowOutcome::Completed,
+            ..
+        }
+    )));
+}
+
+fn deny_header(name: &str, value: &str) -> AclRule {
+    AclRule {
+        id: RuleId::new("deny-header").unwrap(),
+        matcher: MatchExpression::HttpHeader(HttpHeaderMatcher {
+            name: name.to_owned(),
+            value_contains: Some(value.to_owned()),
+        }),
+        action: RuleAction::Deny,
+    }
+}
+
+fn assert_policy_denial(result: &RepeatResult, events: &[AuditEnvelope], stage: PolicyStage) {
+    assert_eq!(
+        result.outcome,
+        RepeatOutcome::Failed(RepeatFailureCategory::PolicyDenied)
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.context.session_id() == result.session_id
+                && event.context.transaction_id() == Some(result.transaction_id))
+    );
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        AuditEvent::ActionExecuted { decision }
+            if decision.trace().evaluated_stage == stage
+                && decision.trace().matched_rule.as_ref().map(RuleId::as_str) == Some("deny-header")
+    )));
+    assert!(matches!(
+        events.last().map(|event| &event.event),
+        Some(AuditEvent::FlowClosed {
+            outcome: FlowOutcome::RepeatPolicyDenied,
+            ..
+        })
+    ));
+}
+
+fn get_request(uri: impl AsRef<str>) -> RepeatRequest {
+    RepeatRequest {
+        source: InterceptContext {
+            session_id: SessionId::new(),
+            transaction_id: freja_domain::TransactionId::new(),
+            source_ip: IpAddr::from([127, 0, 0, 1]),
+        },
+        request: HttpRequestSnapshot {
+            method: http::Method::GET,
+            uri: uri.as_ref().parse().unwrap(),
+            version: http::Version::HTTP_11,
+            headers: http::HeaderMap::new(),
+            body: WireBody::new(Bytes::new()),
+            maximum_head_bytes: 16 * 1_024,
+            maximum_body_bytes: 16 * 1_024,
+        },
+    }
+}
+
+async fn repeat_once(services: DataPlaneServices, command: RepeatRequest) -> RepeatResult {
     let (commands, command_receiver) = mpsc::channel(1);
     let (result_sender, mut results) = mpsc::channel(1);
     let (shutdown, signal) = shutdown_channel();
     let worker = tokio::spawn(
         HttpRepeatExecutor::new(command_receiver, result_sender, services, limits()).run(signal),
     );
-    commands
-        .send(RepeatRequest {
-            source: InterceptContext {
-                session_id: SessionId::new(),
-                transaction_id: freja_domain::TransactionId::new(),
-                source_ip: IpAddr::from([127, 0, 0, 1]),
-            },
-            request: HttpRequestSnapshot {
-                method: http::Method::GET,
-                uri: format!("https://localhost:{}/through-freja", origin.port())
-                    .parse()
-                    .unwrap(),
-                version: http::Version::HTTP_11,
-                headers: http::HeaderMap::new(),
-                body: WireBody::new(Bytes::new()),
-                maximum_head_bytes: 16 * 1_024,
-                maximum_body_bytes: 16 * 1_024,
-            },
-        })
-        .await
-        .unwrap();
-
+    commands.send(command).await.unwrap();
     let result = timeout(Duration::from_secs(2), results.recv())
         .await
         .unwrap()
         .unwrap();
-    let RepeatOutcome::Response(response) = result.outcome else {
-        panic!("HTTPS repeat should return a response");
-    };
-    assert_eq!(response.status, http::StatusCode::OK);
-    assert_eq!(response.body, b"h1-ok");
-    shutdown.shutdown();
-    worker.await.unwrap().unwrap();
-    origin_task.await.unwrap();
-    fs::remove_dir_all(directory).unwrap();
+    stop_proxy(shutdown, worker).await;
+    result
 }
 
 async fn spawn_repeat_origin(
