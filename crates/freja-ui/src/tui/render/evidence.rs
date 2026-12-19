@@ -8,6 +8,9 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
+const EXPANDED_CONTEXT_LINES: usize = 6;
+const COMPACT_CONTEXT_LINES: usize = 2;
+const NOTICE_ROWS: u16 = 2;
 const MAXIMUM_SCROLL_OFFSET: i64 = u16::MAX as i64;
 
 pub(super) fn render_evidence(frame: &mut Frame<'_>, model: &TuiModel, area: Rect) {
@@ -26,9 +29,9 @@ pub(super) fn render_evidence(frame: &mut Frame<'_>, model: &TuiModel, area: Rec
     frame.render_widget(block, area);
     if let Some(row) = row.filter(|row| row.kind == TrafficKind::Http) {
         let maximum_lines = if model.expanded_pane == Some(FocusPane::Evidence) {
-            6
+            EXPANDED_CONTEXT_LINES
         } else {
-            2
+            COMPACT_CONTEXT_LINES
         };
         let context = request_context(row, evidence_area.width, maximum_lines);
         let height = u16::try_from(context.len())
@@ -52,7 +55,7 @@ pub(super) fn render_evidence(frame: &mut Frame<'_>, model: &TuiModel, area: Rec
             "No evaluations retained. Findings do not identify an applied rule."
         };
         let notice = Rect {
-            height: evidence_area.height.min(2),
+            height: evidence_area.height.min(NOTICE_ROWS),
             ..evidence_area
         };
         frame.render_widget(
@@ -103,9 +106,14 @@ pub(super) fn render_rule_detail(frame: &mut Frame<'_>, model: &TuiModel) {
     frame.render_widget(block, area);
     let snapshot = &detail.snapshot;
     let trace = &snapshot.trace;
-    let identity = detail.identity.1.map_or_else(
-        || format!("TCP Session: {}", detail.identity.0),
-        |id| format!("Transaction: {id} | Session: {}", detail.identity.0),
+    let identity = detail.identity.transaction_id.map_or_else(
+        || format!("TCP Session: {}", detail.identity.session_id),
+        |id| {
+            format!(
+                "Transaction: {id} | Session: {}",
+                detail.identity.session_id
+            )
+        },
     );
     let mut header = vec![
         Line::from(identity),
@@ -117,7 +125,7 @@ pub(super) fn render_rule_detail(frame: &mut Frame<'_>, model: &TuiModel) {
     header.extend(bounded_context_lines(
         &escape_terminal_bytes(detail.request.as_bytes()).replace('\n', "\\n"),
         inner.width,
-        2,
+        COMPACT_CONTEXT_LINES,
     ));
     if detail.request_incomplete {
         header.push(Line::from("[Request context shortened by retention limit]"));

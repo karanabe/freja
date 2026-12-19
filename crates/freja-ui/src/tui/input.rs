@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use super::{
     EVENT_POLL_INTERVAL, FocusPane, TuiError, TuiModel, TuiPage,
     editor::EditorMode,
+    evidence::EvaluationStep,
     model::{EditorTarget, RepeatState},
 };
 
@@ -46,7 +47,6 @@ pub(super) fn handle_key(
     handle_key_with_repeat(key, model, pending, None)
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn handle_key_with_repeat(
     key: KeyEvent,
     model: &mut TuiModel,
@@ -78,11 +78,11 @@ pub(super) fn handle_key_with_repeat(
     if model.focus == FocusPane::Evidence && !key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('j') => {
-                model.select_evaluation(true);
+                model.select_evaluation(EvaluationStep::Next);
                 return false;
             }
             KeyCode::Char('k') => {
-                model.select_evaluation(false);
+                model.select_evaluation(EvaluationStep::Previous);
                 return false;
             }
             KeyCode::Enter => {
@@ -105,38 +105,7 @@ pub(super) fn handle_key_with_repeat(
         model.leave_repeat();
         return false;
     }
-    if model.expanded_pane().is_some() {
-        match key.code {
-            KeyCode::Char('R') if model.page == TuiPage::Traffic => {
-                create_repeat_workspace(model, pending, repeat_sender);
-            }
-            KeyCode::Char('e') if model.page == TuiPage::Repeat => {
-                open_repeat_editor(model, false);
-            }
-            KeyCode::Char('i') if model.page == TuiPage::Repeat => {
-                open_repeat_editor(model, true);
-            }
-            KeyCode::Char('s') if model.page == TuiPage::Repeat => {
-                send_repeat(model, repeat_sender);
-            }
-            KeyCode::Char('d') if model.page == TuiPage::Repeat => {
-                if !model.delete_selected_repeat() {
-                    model.set_input_notice(
-                        "an in-flight repeat workspace cannot be deleted".to_owned(),
-                    );
-                }
-            }
-            KeyCode::Char('e') if model.selected_is_paused() => {
-                open_request_editor(model, pending, false);
-            }
-            KeyCode::Char('i') if model.selected_is_paused() => {
-                open_request_editor(model, pending, true);
-            }
-            _ => handle_expanded_key(key.code, model),
-        }
-        return false;
-    }
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    if model.expanded_pane().is_none() && key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('h' | 'k') => model.focus_previous(),
             KeyCode::Char('j' | 'l') => model.focus_next(),
@@ -144,96 +113,29 @@ pub(super) fn handle_key_with_repeat(
         }
         return false;
     }
-    match key.code {
-        KeyCode::Char('1') => {
-            model.show_traffic();
-        }
-        KeyCode::Char('2') => {
-            model.show_diagnostics();
-        }
-        KeyCode::Char('3') => {
-            model.show_repeat();
-        }
+    handle_pane_key(key.code, model, pending, repeat_sender);
+    false
+}
+
+fn handle_pane_key(
+    key: KeyCode,
+    model: &mut TuiModel,
+    pending: &mut VecDeque<InterceptRequest>,
+    repeat_sender: Option<&mpsc::Sender<RepeatRequest>>,
+) {
+    match key {
         KeyCode::Char('R') if model.page == TuiPage::Traffic => {
             create_repeat_workspace(model, pending, repeat_sender);
         }
-        KeyCode::Char('v') => {
-            model.cycle_layout();
-        }
-        KeyCode::Char('m') => {
-            model.cycle_display_mode();
-        }
-        KeyCode::Char('h') => {
-            model.select_request_side();
-        }
-        KeyCode::Char('l') => {
-            model.select_response_side();
-        }
-        KeyCode::Tab => {
-            model.cycle_focus();
-        }
-        KeyCode::Up | KeyCode::Char('k')
-            if matches!(model.focus, FocusPane::Flows | FocusPane::RepeatWorkspaces) =>
-        {
-            model.select_previous();
-        }
-        KeyCode::Down | KeyCode::Char('j')
-            if matches!(model.focus, FocusPane::Flows | FocusPane::RepeatWorkspaces) =>
-        {
-            model.select_next();
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            model.scroll_up(1);
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            model.scroll_down(1);
-        }
-        KeyCode::PageUp => {
-            model.scroll_up(PAGE_SCROLL_ROWS);
-        }
-        KeyCode::PageDown => {
-            model.scroll_down(PAGE_SCROLL_ROWS);
-        }
-        KeyCode::Char('c') if model.page != TuiPage::Repeat => {
-            respond_selected(model, pending, InteractiveDecision::Continue);
-        }
-        KeyCode::Char('r') if model.page != TuiPage::Repeat => {
-            respond_selected(model, pending, InteractiveDecision::Reject);
-        }
-        KeyCode::Char('x') if model.page != TuiPage::Repeat => {
-            respond_selected(model, pending, InteractiveDecision::CancelModification);
-        }
-        KeyCode::Char('s') if model.page == TuiPage::Repeat => {
-            send_repeat(model, repeat_sender);
-        }
+        KeyCode::Char('e') => open_editor(model, pending, EditorMode::Normal),
+        KeyCode::Char('i') => open_editor(model, pending, EditorMode::Insert),
+        KeyCode::Char('s') if model.page == TuiPage::Repeat => send_repeat(model, repeat_sender),
         KeyCode::Char('d') if model.page == TuiPage::Repeat => {
             if !model.delete_selected_repeat() {
                 model
                     .set_input_notice("an in-flight repeat workspace cannot be deleted".to_owned());
             }
         }
-        KeyCode::Char('e') if model.page == TuiPage::Repeat => {
-            open_repeat_editor(model, false);
-        }
-        KeyCode::Char('i') if model.page == TuiPage::Repeat => {
-            open_repeat_editor(model, true);
-        }
-        KeyCode::Char('e') if model.selected_is_paused() => {
-            open_request_editor(model, pending, false);
-        }
-        KeyCode::Char('i') if model.selected_is_paused() => {
-            open_request_editor(model, pending, true);
-        }
-        KeyCode::Enter => {
-            model.expand_focused_pane();
-        }
-        _ => {}
-    }
-    false
-}
-
-fn handle_expanded_key(key: KeyCode, model: &mut TuiModel) {
-    match key {
         KeyCode::Up | KeyCode::Char('k')
             if matches!(model.focus, FocusPane::Flows | FocusPane::RepeatWorkspaces) =>
         {
@@ -251,6 +153,24 @@ fn handle_expanded_key(key: KeyCode, model: &mut TuiModel) {
         KeyCode::Char('h') => model.select_request_side(),
         KeyCode::Char('l') => model.select_response_side(),
         KeyCode::Char('m') => model.cycle_display_mode(),
+        // Expanded panes keep navigation and editing, but disable page changes
+        // and decisions that would release the paused request.
+        _ if model.expanded_pane().is_some() => {}
+        KeyCode::Char('1') => model.show_traffic(),
+        KeyCode::Char('2') => model.show_diagnostics(),
+        KeyCode::Char('3') => model.show_repeat(),
+        KeyCode::Char('v') => model.cycle_layout(),
+        KeyCode::Tab => model.cycle_focus(),
+        KeyCode::Enter => model.expand_focused_pane(),
+        KeyCode::Char('c') if model.page != TuiPage::Repeat => {
+            respond_selected(model, pending, InteractiveDecision::Continue);
+        }
+        KeyCode::Char('r') if model.page != TuiPage::Repeat => {
+            respond_selected(model, pending, InteractiveDecision::Reject);
+        }
+        KeyCode::Char('x') if model.page != TuiPage::Repeat => {
+            respond_selected(model, pending, InteractiveDecision::CancelModification);
+        }
         _ => {}
     }
 }
@@ -350,22 +270,26 @@ fn with_editor(model: &mut TuiModel, action: impl FnOnce(&mut super::editor::Req
     }
 }
 
-fn open_request_editor(
-    model: &mut TuiModel,
-    pending: &VecDeque<InterceptRequest>,
-    insert_mode: bool,
-) {
-    let Some(transaction_id) = model.selected_transaction_id() else {
-        return;
+fn open_editor(model: &mut TuiModel, pending: &VecDeque<InterceptRequest>, mode: EditorMode) {
+    let result = if model.page == TuiPage::Repeat {
+        model.open_repeat_editor()
+    } else {
+        if !model.selected_is_paused() {
+            return;
+        }
+        let Some(transaction_id) = model.selected_transaction_id() else {
+            return;
+        };
+        let Some(request) = pending
+            .iter()
+            .find(|request| request.context.transaction_id == transaction_id)
+        else {
+            return;
+        };
+        model.open_request_editor(request)
     };
-    let Some(request) = pending
-        .iter()
-        .find(|request| request.context.transaction_id == transaction_id)
-    else {
-        return;
-    };
-    match model.open_request_editor(request) {
-        Ok(()) if insert_mode => {
+    match result {
+        Ok(()) if mode == EditorMode::Insert => {
             if let Some(editor) = model.editor_mut() {
                 editor.enter_insert_mode();
             }
@@ -444,18 +368,6 @@ fn create_repeat_workspace(
         model.set_input_notice(
             "original request expired; repeat workspace remains available".to_owned(),
         );
-    }
-}
-
-fn open_repeat_editor(model: &mut TuiModel, insert_mode: bool) {
-    match model.open_repeat_editor() {
-        Ok(()) if insert_mode => {
-            if let Some(editor) = model.editor_mut() {
-                editor.enter_insert_mode();
-            }
-        }
-        Ok(()) => {}
-        Err(error) => model.set_input_notice(format!("request editor unavailable: {error}")),
     }
 }
 

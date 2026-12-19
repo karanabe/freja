@@ -3,7 +3,7 @@ use std::fmt::Write;
 use ratatui::{
     Frame,
     buffer::CellWidth,
-    layout::{Constraint, Direction as LayoutDirection, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
@@ -74,29 +74,33 @@ fn render_minimum_size(frame: &mut Frame<'_>) {
     );
 }
 
+fn list_and_detail(area: Rect) -> [Rect; 2] {
+    Layout::vertical([
+        Constraint::Percentage(FLOW_LIST_PERCENT),
+        Constraint::Percentage(FLOW_DETAIL_PERCENT),
+    ])
+    .areas(area)
+}
+
+fn request_and_response(area: Rect) -> [Rect; 2] {
+    Layout::horizontal([
+        Constraint::Percentage(SPLIT_SIDE_PERCENT),
+        Constraint::Percentage(SPLIT_SIDE_PERCENT),
+    ])
+    .areas(area)
+}
+
 fn render_traffic(frame: &mut Frame<'_>, model: &TuiModel) {
-    let areas = Layout::default()
-        .direction(LayoutDirection::Vertical)
-        .constraints([
-            Constraint::Percentage(FLOW_LIST_PERCENT),
-            Constraint::Percentage(FLOW_DETAIL_PERCENT),
-        ])
-        .split(frame.area());
-    render_flows(frame, model, areas[0]);
+    let [flows, detail] = list_and_detail(frame.area());
+    render_flows(frame, model, flows);
     match model.layout {
         DetailLayout::Split => {
-            let details = Layout::default()
-                .direction(LayoutDirection::Horizontal)
-                .constraints([
-                    Constraint::Percentage(SPLIT_SIDE_PERCENT),
-                    Constraint::Percentage(SPLIT_SIDE_PERCENT),
-                ])
-                .split(areas[1]);
-            render_side(frame, model, SelectedSide::Request, details[0]);
-            render_side(frame, model, SelectedSide::Response, details[1]);
+            let [request, response] = request_and_response(detail);
+            render_side(frame, model, SelectedSide::Request, request);
+            render_side(frame, model, SelectedSide::Response, response);
         }
-        DetailLayout::Request => render_side(frame, model, SelectedSide::Request, areas[1]),
-        DetailLayout::Response => render_side(frame, model, SelectedSide::Response, areas[1]),
+        DetailLayout::Request => render_side(frame, model, SelectedSide::Request, detail),
+        DetailLayout::Response => render_side(frame, model, SelectedSide::Response, detail),
     }
 }
 
@@ -216,23 +220,11 @@ fn render_expanded_pane(frame: &mut Frame<'_>, model: &TuiModel, pane: FocusPane
 }
 
 fn render_repeat(frame: &mut Frame<'_>, model: &TuiModel) {
-    let areas = Layout::default()
-        .direction(LayoutDirection::Vertical)
-        .constraints([
-            Constraint::Percentage(FLOW_LIST_PERCENT),
-            Constraint::Percentage(FLOW_DETAIL_PERCENT),
-        ])
-        .split(frame.area());
-    render_repeat_workspaces(frame, model, areas[0]);
-    let details = Layout::default()
-        .direction(LayoutDirection::Horizontal)
-        .constraints([
-            Constraint::Percentage(SPLIT_SIDE_PERCENT),
-            Constraint::Percentage(SPLIT_SIDE_PERCENT),
-        ])
-        .split(areas[1]);
-    render_repeat_side(frame, model, SelectedSide::Request, details[0]);
-    render_repeat_side(frame, model, SelectedSide::Response, details[1]);
+    let [workspaces, detail] = list_and_detail(frame.area());
+    render_repeat_workspaces(frame, model, workspaces);
+    let [request, response] = request_and_response(detail);
+    render_repeat_side(frame, model, SelectedSide::Request, request);
+    render_repeat_side(frame, model, SelectedSide::Response, response);
 }
 
 fn render_repeat_workspaces(frame: &mut Frame<'_>, model: &TuiModel, area: Rect) {
@@ -321,28 +313,24 @@ fn render_request_editor(frame: &mut Frame<'_>, model: &TuiModel) {
     };
     let area = floating_area(frame.area(), EDITOR_WIDTH_PERCENT, EDITOR_HEIGHT_PERCENT);
     frame.render_widget(Clear, area);
-    let areas = Layout::default()
-        .direction(LayoutDirection::Vertical)
-        .constraints([
-            Constraint::Min(EDITOR_MINIMUM_CONTENT_ROWS),
-            Constraint::Length(EDITOR_STATUS_ROWS),
-        ])
-        .split(area);
-    let visible_columns = areas[0].width.saturating_sub(2);
-    let visible_rows = areas[0].height.saturating_sub(2);
-    let layout = editor_layout(editor, visible_columns);
-    let scroll = editor.keep_cursor_visible(layout.cursor_row, visible_rows);
+    let [draft, status] = Layout::vertical([
+        Constraint::Min(EDITOR_MINIMUM_CONTENT_ROWS),
+        Constraint::Length(EDITOR_STATUS_ROWS),
+    ])
+    .areas(area);
+    let block = Block::default()
+        .title(format!("HTTP/1.1 Request Editor [{:?}]", editor.mode()))
+        .title_style(Style::default().fg(Color::Yellow))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let content = block.inner(draft);
+    let layout = editor_layout(editor, content.width);
+    let scroll = editor.keep_cursor_visible(layout.cursor_row, content.height);
     frame.render_widget(
         Paragraph::new(layout.lines)
-            .block(
-                Block::default()
-                    .title(format!("HTTP/1.1 Request Editor [{:?}]", editor.mode()))
-                    .title_style(Style::default().fg(Color::Yellow))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
-            )
+            .block(block)
             .scroll((scroll, 0)),
-        areas[0],
+        draft,
     );
     frame.render_widget(
         Paragraph::new(editor.status()).block(
@@ -350,21 +338,16 @@ fn render_request_editor(frame: &mut Frame<'_>, model: &TuiModel) {
                 .title("Typed edit — start line and framing headers are protected")
                 .borders(Borders::ALL),
         ),
-        areas[1],
+        status,
     );
-    if visible_columns > 0
-        && visible_rows > 0
+    if !content.is_empty()
         && layout.cursor_row >= scroll
-        && layout.cursor_row < scroll.saturating_add(visible_rows)
+        && layout.cursor_row < scroll.saturating_add(content.height)
     {
         frame.set_cursor_position((
-            areas[0]
-                .x
-                .saturating_add(1)
-                .saturating_add(layout.cursor_column),
-            areas[0]
+            content.x.saturating_add(layout.cursor_column),
+            content
                 .y
-                .saturating_add(1)
                 .saturating_add(layout.cursor_row.saturating_sub(scroll)),
         ));
     }
@@ -463,23 +446,19 @@ fn wrapped_cursor(line_prefix: &str, width: u16) -> (usize, u16) {
 }
 
 fn floating_area(area: Rect, width: u16, height: u16) -> Rect {
-    let vertical = Layout::default()
-        .direction(LayoutDirection::Vertical)
-        .constraints([
-            Constraint::Percentage(100_u16.saturating_sub(height) / 2),
-            Constraint::Percentage(height),
-            Constraint::Min(0),
-        ])
-        .split(area);
-    let horizontal = Layout::default()
-        .direction(LayoutDirection::Horizontal)
-        .constraints([
-            Constraint::Percentage(100_u16.saturating_sub(width) / 2),
-            Constraint::Percentage(width),
-            Constraint::Min(0),
-        ])
-        .split(vertical[1]);
-    horizontal[1]
+    let [_, middle, _] = Layout::vertical([
+        Constraint::Percentage(100_u16.saturating_sub(height) / 2),
+        Constraint::Percentage(height),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    let [_, center, _] = Layout::horizontal([
+        Constraint::Percentage(100_u16.saturating_sub(width) / 2),
+        Constraint::Percentage(width),
+        Constraint::Min(0),
+    ])
+    .areas(middle);
+    center
 }
 
 fn side_lines(side: &SideSnapshot, kind: TrafficKind, mode: DisplayMode) -> Vec<Line<'static>> {
@@ -620,17 +599,15 @@ fn is_json(headers: &[(String, Vec<u8>)]) -> bool {
 }
 
 fn render_diagnostics(frame: &mut Frame<'_>, model: &TuiModel) {
-    let areas = Layout::default()
-        .direction(LayoutDirection::Vertical)
-        .constraints([
-            Constraint::Percentage(DIAGNOSTICS_EVIDENCE_PERCENT),
-            Constraint::Min(DIAGNOSTICS_MINIMUM_LOG_ROWS),
-            Constraint::Length(DIAGNOSTICS_STATISTICS_ROWS),
-        ])
-        .split(frame.area());
-    render_evidence(frame, model, areas[0]);
-    render_operational_logs(frame, model, areas[1]);
-    render_stats(frame, model, areas[2]);
+    let [evidence, logs, stats] = Layout::vertical([
+        Constraint::Percentage(DIAGNOSTICS_EVIDENCE_PERCENT),
+        Constraint::Min(DIAGNOSTICS_MINIMUM_LOG_ROWS),
+        Constraint::Length(DIAGNOSTICS_STATISTICS_ROWS),
+    ])
+    .areas(frame.area());
+    render_evidence(frame, model, evidence);
+    render_operational_logs(frame, model, logs);
+    render_stats(frame, model, stats);
 }
 
 fn render_operational_logs(frame: &mut Frame<'_>, model: &TuiModel, area: Rect) {

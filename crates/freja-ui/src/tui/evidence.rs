@@ -12,7 +12,26 @@ const MAXIMUM_REASONS: usize = 64;
 const MAXIMUM_REASON_BYTES: usize = 1024;
 const MAXIMUM_EVIDENCE_SCROLL: i32 = u16::MAX as i32;
 
-type RowIdentity = (SessionId, Option<TransactionId>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RowIdentity {
+    pub(super) session_id: SessionId,
+    pub(super) transaction_id: Option<TransactionId>,
+}
+
+impl From<&TrafficRow> for RowIdentity {
+    fn from(row: &TrafficRow) -> Self {
+        Self {
+            session_id: row.session_id,
+            transaction_id: row.transaction_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum EvaluationStep {
+    Next,
+    Previous,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct EvidenceView {
@@ -72,9 +91,7 @@ fn truncate(text: &mut String, limit: usize) -> bool {
 impl TuiModel {
     pub(super) fn reset_evidence_view(&mut self) {
         self.evidence_view = EvidenceView {
-            row: self
-                .selected_row()
-                .map(|row| (row.session_id, row.transaction_id)),
+            row: self.selected_row().map(RowIdentity::from),
             selected: self
                 .selected_row()
                 .and_then(|row| row.traces.front().map(|trace| trace.id)),
@@ -89,12 +106,14 @@ impl TuiModel {
         transaction: Option<TransactionId>,
         id: u64,
     ) {
+        let identity = RowIdentity {
+            session_id: session,
+            transaction_id: transaction,
+        };
         if self.page == super::TuiPage::Diagnostics && self.evidence_view.row.is_none() {
-            self.evidence_view.row = Some((session, transaction));
+            self.evidence_view.row = Some(identity);
         }
-        if self.evidence_view.row == Some((session, transaction))
-            && self.evidence_view.selected.is_none()
-        {
+        if self.evidence_view.row == Some(identity) && self.evidence_view.selected.is_none() {
             self.evidence_view.selected = Some(id);
         }
     }
@@ -103,7 +122,7 @@ impl TuiModel {
         let identity = self.evidence_view.row?;
         self.rows
             .iter()
-            .find(|row| (row.session_id, row.transaction_id) == identity)
+            .find(|row| RowIdentity::from(*row) == identity)
     }
 
     pub(super) fn selected_evaluation(&self) -> Option<&TraceSnapshot> {
@@ -114,7 +133,7 @@ impl TuiModel {
         }
     }
 
-    pub(super) fn select_evaluation(&mut self, next: bool) {
+    pub(super) fn select_evaluation(&mut self, step: EvaluationStep) {
         let Some(row) = self.evidence_row() else {
             return;
         };
@@ -122,14 +141,11 @@ impl TuiModel {
             .evidence_view
             .selected
             .and_then(|id| row.traces.iter().position(|trace| trace.id == id));
-        let index = current.map_or(0, |index| {
-            if next {
-                index
-                    .saturating_add(1)
-                    .min(row.traces.len().saturating_sub(1))
-            } else {
-                index.saturating_sub(1)
-            }
+        let index = current.map_or(0, |index| match step {
+            EvaluationStep::Next => index
+                .saturating_add(1)
+                .min(row.traces.len().saturating_sub(1)),
+            EvaluationStep::Previous => index.saturating_sub(1),
         });
         let Some(id) = row.traces.get(index).map(|trace| trace.id) else {
             return;
@@ -148,7 +164,7 @@ impl TuiModel {
         let Some(row) = self.evidence_row() else {
             return;
         };
-        let identity = (row.session_id, row.transaction_id);
+        let identity = RowIdentity::from(row);
         let mut request = row
             .request
             .start_line
@@ -192,7 +208,7 @@ impl TuiModel {
     pub(super) fn detail_original_retained(&self) -> bool {
         self.evidence_view.detail.as_ref().is_some_and(|detail| {
             self.rows.iter().any(|row| {
-                (row.session_id, row.transaction_id) == detail.identity
+                RowIdentity::from(row) == detail.identity
                     && row
                         .traces
                         .iter()
