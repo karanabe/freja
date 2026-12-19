@@ -1,10 +1,10 @@
 use freja_audit::{AuditEnvelope, AuditEvent, FlowOutcome};
-use freja_domain::{Direction, ResolvedTargetFacts, SessionId};
+use freja_domain::{Direction, InspectionMode, ResolvedTargetFacts, SessionId};
 use freja_policy::hook::{
     HttpResponseSnapshot, RepeatFailureCategory, RepeatOutcome, RepeatRequest, RepeatResult,
     WireBody, normalize_replaced_body_headers,
 };
-use http::{Method, Request, Response, Version, header};
+use http::{Method, Request, Response, Version};
 use http_body_util::BodyExt as _;
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     http::target::ForwardScheme,
-    inspection::{BodyTransform, FlowInspector},
+    inspection::{BodyTransform, FlowInspector, HttpBodySide},
 };
 
 /// Sequential, tracked worker for bounded HTTP/1.1 repeat requests from the TUI.
@@ -203,7 +203,7 @@ impl HttpExchange<'_> {
         let (mut parts, body) = request.into_parts();
         let transformed = self
             .inspector(&resolved)
-            .preflight_http_body(Direction::HttpRequestBody, body.bytes().clone())
+            .preflight_http_body(HttpBodySide::Request, body.bytes().clone())
             .await?
             .ok_or(AttemptError::Category(RepeatFailureCategory::Inspection))?;
         if transformed.replaced {
@@ -288,7 +288,7 @@ impl HttpExchange<'_> {
         let mut retained = RetainedBody::new(maximum);
         if let Some(body) = body {
             let mut inspection = self.inspector(target);
-            if inspection.uses_preflight() {
+            if inspection.mode() == InspectionMode::Preflight {
                 let read = collect_bounded(
                     body,
                     self.limits.body_prefix_bytes,
@@ -299,7 +299,7 @@ impl HttpExchange<'_> {
                     result = read => result?,
                 };
                 let transformed = inspection
-                    .preflight_http_body(Direction::HttpResponseBody, bytes)
+                    .preflight_http_body(HttpBodySide::Response, bytes)
                     .await?
                     .ok_or(AttemptError::Category(RepeatFailureCategory::Inspection))?;
                 retained.record(&transformed);
@@ -320,15 +320,14 @@ impl HttpExchange<'_> {
     async fn stream_repeat_response(
         &self,
         mut body: Incoming,
-        mut inspection: FlowInspector,
+        inspection: FlowInspector,
         response_headers: &http::HeaderMap,
         retained: &mut RetainedBody,
         shutdown: &mut ShutdownSignal,
     ) -> Result<(), AttemptError> {
-        let decoded_replacement_allowed = !response_headers.contains_key(header::CONTENT_ENCODING);
-        if self.services.hooks().may_mutate_response_body() && !decoded_replacement_allowed {
-            return Err(AttemptError::Category(RepeatFailureCategory::Inspection));
-        }
+        let mut stream = inspection
+            .into_http_stream(HttpBodySide::Response, response_headers)
+            .map_err(|_| AttemptError::Category(RepeatFailureCategory::Inspection))?;
         loop {
             let frame = tokio::select! {
                 () = shutdown.cancelled() => return Err(ProxyError::Shutdown.into()),
@@ -345,19 +344,10 @@ impl HttpExchange<'_> {
             let Ok(data) = frame.into_data() else {
                 continue;
             };
-            if !inspection
-                .permits(Direction::HttpResponseBody, &data)
-                .await?
-            {
+            if !stream.permits(&data).await? {
                 return Err(AttemptError::Category(RepeatFailureCategory::Inspection));
             }
-            let transformed = inspection
-                .transform_http_body(
-                    Direction::HttpResponseBody,
-                    data,
-                    decoded_replacement_allowed,
-                )
-                .await?;
+            let transformed = stream.transform(data).await?;
             retained.record(&transformed);
         }
         Ok(())

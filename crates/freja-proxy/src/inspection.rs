@@ -2,11 +2,13 @@ use freja_domain::{
     Direction, InspectionMode, Protocol, ReplayFacts, ResolvedTargetFacts, SessionId, TransactionId,
 };
 use freja_policy::StreamScanner;
-use freja_policy::hook::{
-    BodyMutationPlan, ChunkMutationPlan, MutationError, WireBody, apply_body_mutation,
-};
+use freja_policy::hook::{ChunkMutationPlan, MutationError};
 
 use crate::{DataPlaneServices, ProxyError, destination::record_action, runtime::DecisionSnapshot};
+
+mod http;
+
+pub(crate) use http::{BodyTransform, HttpBodySide, StreamingBody};
 
 /// Per-flow detector state with an independent bounded suffix for each direction.
 pub(crate) struct FlowInspector {
@@ -26,11 +28,6 @@ pub(crate) struct FlowInspector {
     ui_truncation_reported: [bool; 4],
     maximum_inspected_bytes: usize,
     inspected_bytes: [usize; 4],
-}
-
-pub(crate) struct BodyTransform {
-    pub bytes: bytes::Bytes,
-    pub replaced: bool,
 }
 
 impl FlowInspector {
@@ -64,6 +61,10 @@ impl FlowInspector {
             maximum_inspected_bytes,
             inspected_bytes: [0; 4],
         }
+    }
+
+    pub(crate) fn mode(&self) -> InspectionMode {
+        self.decision.inspection_mode()
     }
 
     pub(crate) fn uses_preflight(&self) -> bool {
@@ -227,71 +228,6 @@ impl FlowInspector {
             ChunkMutationPlan::Replace(replacement) => Ok(Some(replacement)),
             ChunkMutationPlan::Drop => Ok(None),
         }
-    }
-
-    /// Check a complete, bounded HTTP body before running its mutation hook.
-    /// A rejected body is never offered to the hook.
-    pub(crate) async fn preflight_http_body(
-        &mut self,
-        direction: Direction,
-        bytes: bytes::Bytes,
-    ) -> Result<Option<BodyTransform>, ProxyError> {
-        if !self.permits(direction, &bytes).await? {
-            return Ok(None);
-        }
-        self.transform_http_body(direction, bytes, true)
-            .await
-            .map(Some)
-    }
-
-    pub(crate) async fn transform_http_body(
-        &self,
-        direction: Direction,
-        bytes: bytes::Bytes,
-        decoded_replacement_allowed: bool,
-    ) -> Result<BodyTransform, ProxyError> {
-        if self.services.hooks().mode() == freja_domain::HookMode::Disabled {
-            return Ok(BodyTransform {
-                bytes,
-                replaced: false,
-            });
-        }
-        let body = WireBody::new(bytes.clone());
-        let (stage, result) = match direction {
-            Direction::HttpRequestBody => (
-                freja_audit::AuditHookStage::HttpRequestBody,
-                self.services.hooks().request_body(&body).await,
-            ),
-            Direction::HttpResponseBody => (
-                freja_audit::AuditHookStage::HttpResponseBody,
-                self.services.hooks().response_body(&body).await,
-            ),
-            Direction::ClientToUpstream | Direction::UpstreamToClient => {
-                return Ok(BodyTransform {
-                    bytes,
-                    replaced: false,
-                });
-            }
-        };
-        let context = self
-            .decision
-            .audit_context(self.session_id, self.transaction_id);
-        self.services
-            .publish_hook_outcome(context, stage, result.is_ok())
-            .await?;
-        let automatic_plan = result.map_err(ProxyError::Hook)?;
-        let automatic_replaced = matches!(automatic_plan, BodyMutationPlan::Replace(_));
-        if automatic_replaced && !decoded_replacement_allowed {
-            return Err(ProxyError::HookMutation(
-                MutationError::EncodedBodyReplacement,
-            ));
-        }
-        let automatic = apply_body_mutation(&body, &automatic_plan, self.maximum_inspected_bytes)
-            .map_err(ProxyError::HookMutation)?;
-        Ok(BodyTransform {
-            bytes: automatic,
-            replaced: automatic_replaced,
-        })
     }
 }
 

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use freja_domain::{Direction, HookMode, Protocol, ResolvedTargetFacts};
+use freja_domain::{HookMode, InspectionMode, Protocol, ResolvedTargetFacts};
 use freja_policy::hook::{
     BodyMutationPlan, HttpRequestSnapshot, InteractiveDecision, WireBody, apply_body_mutation,
     apply_head_mutation, apply_http_mutation, normalize_replaced_body_headers,
@@ -13,6 +13,9 @@ use super::{
     BodyError, BodyFrame, CollectError, FlowInspector, HttpExchange, HttpService, ProxyBody,
     ProxyError, ShutdownSignal, channel, collect_bounded, full, response::text_response,
 };
+use crate::inspection::{HttpBodySide, StreamingBody};
+
+const BODY_FRAME_CHANNEL_CAPACITY: usize = 8;
 
 impl HttpExchange<'_> {
     /// The scanner and its mode must use the same snapshot across a reload.
@@ -101,24 +104,16 @@ impl HttpService {
         let interactive = self.services.hooks().mode() == HookMode::Interactive;
         let mut inspection = exchange.inspector(target);
         let (mut parts, body) = request.into_parts();
-        if !interactive && !inspection.uses_preflight() {
-            let body_may_change = self.services.hooks().may_mutate_request_body();
-            let decoded_replacement_allowed = !parts.headers.contains_key(header::CONTENT_ENCODING);
-            if body_may_change && !decoded_replacement_allowed {
+        if !interactive && inspection.mode() == InspectionMode::Streaming {
+            let Ok(stream) = inspection.into_http_stream(HttpBodySide::Request, &parts.headers)
+            else {
                 return Ok(RequestDisposition::Respond(text_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "content-encoded body hooks require preflight mode\n",
                 )));
-            }
-            prepare_streaming_headers(&mut parts.headers, body_may_change);
+            };
             let body = self
-                .start_streaming_inspection(
-                    body,
-                    inspection,
-                    Direction::HttpRequestBody,
-                    decoded_replacement_allowed,
-                    body_may_change,
-                )
+                .start_streaming_inspection(body, stream, &mut parts.headers)
                 .await?;
             return Ok(RequestDisposition::Forward(Request::from_parts(
                 parts, body,
@@ -158,7 +153,7 @@ impl HttpService {
             }
         };
         let Some(transformed) = inspection
-            .preflight_http_body(Direction::HttpRequestBody, original)
+            .preflight_http_body(HttpBodySide::Request, original)
             .await?
         else {
             return Ok(RequestDisposition::Respond(block_page()));
@@ -183,53 +178,36 @@ impl HttpService {
     pub(super) async fn start_streaming_inspection(
         &self,
         body: Incoming,
-        inspection: FlowInspector,
-        direction: Direction,
-        decoded_replacement_allowed: bool,
-        body_may_change: bool,
+        stream: StreamingBody,
+        headers: &mut http::HeaderMap,
     ) -> Result<ProxyBody, ProxyError> {
-        let (sender, inspected) = channel(8);
+        if stream.may_replace() {
+            normalize_replaced_body_headers(headers);
+            headers.remove(header::CONTENT_LENGTH);
+            headers.remove(header::TRANSFER_ENCODING);
+        }
+        let (sender, inspected) = channel(BODY_FRAME_CHANNEL_CAPACITY);
         let handle = tokio::spawn(pump_inspected_body(
             body,
             sender,
-            inspection,
-            BodyPumpConfig {
-                direction,
-                maximum_inspected_bytes: self.limits.body_prefix_bytes,
-                read_timeout: self.limits.read_timeout,
-                decoded_replacement_allowed,
-                body_may_change,
-                shutdown: self.shutdown.clone(),
-            },
+            stream,
+            self.limits.body_prefix_bytes,
+            self.limits.read_timeout,
+            self.shutdown.clone(),
         ));
         self.register_task(handle).await?;
         Ok(inspected)
     }
 }
 
-struct BodyPumpConfig {
-    direction: Direction,
-    maximum_inspected_bytes: usize,
-    read_timeout: std::time::Duration,
-    decoded_replacement_allowed: bool,
-    body_may_change: bool,
-    shutdown: ShutdownSignal,
-}
-
 async fn pump_inspected_body(
     mut body: Incoming,
     sender: mpsc::Sender<BodyFrame>,
-    mut inspection: FlowInspector,
-    config: BodyPumpConfig,
+    mut stream: StreamingBody,
+    maximum_inspected_bytes: usize,
+    read_timeout: std::time::Duration,
+    mut shutdown: ShutdownSignal,
 ) -> Result<(), ProxyError> {
-    let BodyPumpConfig {
-        direction,
-        maximum_inspected_bytes,
-        read_timeout,
-        decoded_replacement_allowed,
-        body_may_change,
-        mut shutdown,
-    } = config;
     let mut inspected_bytes = 0_usize;
     loop {
         let frame = tokio::select! {
@@ -253,7 +231,7 @@ async fn pump_inspected_body(
         let data = match frame.into_data() {
             Ok(data) => data,
             Err(frame) => {
-                if body_may_change {
+                if stream.may_replace() {
                     continue;
                 }
                 if !send_body_frame(&sender, Ok(frame), &mut shutdown).await {
@@ -265,7 +243,7 @@ async fn pump_inspected_body(
         let remaining = maximum_inspected_bytes.saturating_sub(inspected_bytes);
         let inspect_count = remaining.min(data.len());
         if inspect_count > 0 {
-            match inspection.permits(direction, &data[..inspect_count]).await {
+            match stream.permits(&data[..inspect_count]).await {
                 Ok(true) => {}
                 Ok(false) => {
                     send_body_frame(&sender, Err(BodyError::InspectionBlocked), &mut shutdown)
@@ -284,10 +262,7 @@ async fn pump_inspected_body(
             }
             inspected_bytes = inspected_bytes.saturating_add(inspect_count);
         }
-        let transformed = match inspection
-            .transform_http_body(direction, data, decoded_replacement_allowed)
-            .await
-        {
+        let transformed = match stream.transform(data).await {
             Ok(data) => data,
             Err(error) => {
                 send_body_frame(
@@ -326,14 +301,6 @@ pub(super) fn set_content_length(headers: &mut http::HeaderMap, length: u64) {
     headers.remove(header::TRANSFER_ENCODING);
     headers.remove(header::TRAILER);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-}
-
-pub(super) fn prepare_streaming_headers(headers: &mut http::HeaderMap, body_may_change: bool) {
-    if body_may_change {
-        normalize_replaced_body_headers(headers);
-        headers.remove(header::CONTENT_LENGTH);
-        headers.remove(header::TRANSFER_ENCODING);
-    }
 }
 
 pub(super) fn response_has_no_content(request_method: &Method, status: StatusCode) -> bool {

@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 
-use freja_domain::{Direction, ResolvedTargetFacts, TransactionId};
+use freja_domain::{InspectionMode, ResolvedTargetFacts, TransactionId};
 use freja_policy::hook::normalize_replaced_body_headers;
-use http::{Method, Request, Response, StatusCode, Uri, Version, header};
+use http::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -14,12 +14,12 @@ use tokio::{
 
 use super::{
     CollectError, ForwardTarget, HttpExchange, HttpService, ProxyBody, ProxyError, TargetAuthority,
-    body::{RequestDisposition, block_page, prepare_streaming_headers, set_content_length},
+    body::{RequestDisposition, block_page, set_content_length},
     collect_bounded, full, headers,
     intercept::{InterceptedProtocol, InterceptedUpstreamSender},
     response::{ResponseError, text_response},
 };
-use crate::http::wire::ResponseCaptureIo;
+use crate::{http::wire::ResponseCaptureIo, inspection::HttpBodySide};
 
 /// Plain HTTP owns a new connection. Inner requests share the sender pinned
 /// to the authorized CONNECT destination and negotiated protocol.
@@ -194,7 +194,7 @@ impl HttpService {
             return Ok(Response::from_parts(parts, full(bytes::Bytes::new())));
         };
         let mut inspection = exchange.inspector(target);
-        let body = if inspection.uses_preflight() {
+        let body = if inspection.mode() == InspectionMode::Preflight {
             let bytes = match collect_bounded(
                 body,
                 self.limits.body_prefix_bytes,
@@ -214,7 +214,7 @@ impl HttpService {
                 }
             };
             let Some(transformed) = inspection
-                .preflight_http_body(Direction::HttpResponseBody, bytes)
+                .preflight_http_body(HttpBodySide::Response, bytes)
                 .await?
             else {
                 return Ok(block_page());
@@ -225,23 +225,15 @@ impl HttpService {
             set_content_length(&mut parts.headers, transformed.bytes.len() as u64);
             full(transformed.bytes)
         } else {
-            let body_may_change = self.services.hooks().may_mutate_response_body();
-            let decoded_replacement_allowed = !parts.headers.contains_key(header::CONTENT_ENCODING);
-            if body_may_change && !decoded_replacement_allowed {
+            let Ok(stream) = inspection.into_http_stream(HttpBodySide::Response, &parts.headers)
+            else {
                 return Ok(text_response(
                     StatusCode::BAD_GATEWAY,
                     "content-encoded response hooks require preflight mode\n",
                 ));
-            }
-            prepare_streaming_headers(&mut parts.headers, body_may_change);
-            self.start_streaming_inspection(
-                body,
-                inspection,
-                Direction::HttpResponseBody,
-                decoded_replacement_allowed,
-                body_may_change,
-            )
-            .await?
+            };
+            self.start_streaming_inspection(body, stream, &mut parts.headers)
+                .await?
         };
         Ok(Response::from_parts(parts, body))
     }

@@ -193,6 +193,49 @@ impl HttpResponseBodyHook for ReplaceResponse {
 }
 
 #[tokio::test]
+async fn live_and_repeat_reject_encoded_streams_before_the_response_hook_runs() {
+    // A gzip member containing "hello".
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 25\r\n\r\n\
+        \x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcbH\xcd\xc9\xc9\x07\x00\x86\xa6\x106\x05\x00\x00\x00";
+    let (services, mut audit) = services(Vec::new(), local_access());
+    let mut hooks = HookRegistry::default();
+    hooks.register_response_body(Arc::new(ReplaceResponse));
+    let services = services.with_hooks(HookRunner::new(
+        HookMode::Automatic,
+        hooks,
+        Duration::from_secs(1),
+        HookFailurePolicy::FailClosed,
+    ));
+
+    let (origin, task) = spawn_fixed_origin(RESPONSE).await;
+    let (proxy, shutdown, proxy_task) = bind_proxy(vec![Port::HTTPS], services.clone()).await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(format!("GET http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(read_head(&mut client).await.starts_with(b"HTTP/1.1 502"));
+    drop(client);
+    task.await.unwrap();
+    stop_proxy(shutdown, proxy_task).await;
+
+    let (origin, task) = spawn_fixed_origin(RESPONSE).await;
+    let result = repeat_once(services, get_request(format!("http://{origin}/"))).await;
+    task.await.unwrap();
+    assert!(matches!(
+        result.outcome,
+        RepeatOutcome::Failed(RepeatFailureCategory::Inspection)
+    ));
+    assert!(!collect_events(&mut audit).iter().any(|event| matches!(
+        event.event,
+        AuditEvent::HookExecuted {
+            stage: AuditHookStage::HttpResponseBody,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
 async fn repeat_preflight_counts_the_full_replacement_before_ui_truncation() {
     let (origin, task) = spawn_fixed_origin(
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"original\"\r\n\r\nhello",
