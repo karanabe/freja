@@ -10,7 +10,7 @@ use std::{
 use freja_domain::{Direction, SessionId, TransactionId};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::framing::{FramerEvent, Http1Framer, MessageRole, ResponseContext, WireMessage};
+use super::framing::{FramerEvent, Http1Framer, MessageRole, WireMessage};
 use crate::DataPlaneServices;
 
 #[derive(Debug)]
@@ -58,7 +58,9 @@ impl RequestCaptureState {
                         });
                     }
                 }
-                FramerEvent::Complete { sequence, message } => {
+                FramerEvent::Complete {
+                    sequence, message, ..
+                } => {
                     self.set_result(sequence, Ok(message), &mut captures);
                 }
                 FramerEvent::Failed { sequence, error } => {
@@ -334,10 +336,7 @@ struct ResponseCapture {
     services: DataPlaneServices,
     session_id: SessionId,
     transaction_id: TransactionId,
-    maximum_capture_bytes: usize,
-    retained: Vec<u8>,
-    observed: u64,
-    truncated: bool,
+    combined: WireMessage,
     terminal: bool,
 }
 
@@ -353,17 +352,20 @@ impl ResponseCapture {
         for event in events {
             match event {
                 FramerEvent::Started { .. } => {}
-                FramerEvent::Complete { message, .. } => {
-                    let informational = message.informational;
-                    self.append(&message);
+                FramerEvent::Complete {
+                    message,
+                    informational,
+                    ..
+                } => {
+                    self.combined.append_message(&message);
                     if !informational {
                         self.services.publish_wire_capture(
                             self.session_id,
                             self.transaction_id,
                             Direction::HttpResponseBody,
-                            std::mem::take(&mut self.retained),
-                            self.observed,
-                            self.truncated,
+                            std::mem::take(&mut self.combined.bytes),
+                            self.combined.observed_bytes,
+                            self.combined.truncated,
                         );
                         self.terminal = true;
                     }
@@ -379,16 +381,6 @@ impl ResponseCapture {
                 }
             }
         }
-    }
-
-    fn append(&mut self, message: &WireMessage) {
-        self.observed = self.observed.saturating_add(message.observed_bytes);
-        let remaining = self
-            .maximum_capture_bytes
-            .saturating_sub(self.retained.len());
-        let count = remaining.min(message.bytes.len());
-        self.retained.extend_from_slice(&message.bytes[..count]);
-        self.truncated |= message.truncated || count < message.bytes.len();
     }
 
     fn abort(&mut self) {
@@ -413,7 +405,6 @@ pub(crate) struct ResponseCaptureIo<S> {
 }
 
 impl<S> ResponseCaptureIo<S> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         inner: S,
         services: DataPlaneServices,
@@ -421,28 +412,21 @@ impl<S> ResponseCaptureIo<S> {
         transaction_id: TransactionId,
         maximum_head_bytes: usize,
         maximum_content_bytes: usize,
-        request_was_head: bool,
-        request_was_connect: bool,
+        method: &http::Method,
     ) -> Self {
         let maximum_capture_bytes = maximum_head_bytes.saturating_add(maximum_content_bytes);
         Self {
             inner,
             capture: ResponseCapture {
                 framer: Http1Framer::new(
-                    MessageRole::Response(ResponseContext {
-                        request_was_head,
-                        request_was_connect,
-                    }),
+                    MessageRole::Response(method.clone()),
                     maximum_head_bytes,
                     maximum_capture_bytes,
                 ),
                 services,
                 session_id,
                 transaction_id,
-                maximum_capture_bytes,
-                retained: Vec::new(),
-                observed: 0,
-                truncated: false,
+                combined: WireMessage::new(maximum_capture_bytes),
                 terminal: false,
             },
         }

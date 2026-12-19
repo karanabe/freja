@@ -288,7 +288,6 @@ impl HttpService {
         request: Request<ProxyBody>,
         transaction_id: TransactionId,
     ) -> Result<Response<Incoming>, ProxyError> {
-        let request_was_head = request.method() == Method::HEAD;
         if let Some(capture) = self.services.ui_capture_settings() {
             let upstream = ResponseCaptureIo::new(
                 upstream,
@@ -297,8 +296,7 @@ impl HttpService {
                 transaction_id,
                 self.limits.header_bytes,
                 capture.content_bytes(),
-                request_was_head,
-                false,
+                request.method(),
             );
             return self.send_request_on(upstream, request).await;
         }
