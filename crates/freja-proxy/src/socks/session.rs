@@ -9,8 +9,7 @@ use tokio::net::TcpStream;
 
 use super::{
     DataPlaneServices, FlowInspector, ProxyError, ProxyLimits, RelayLimits, RelayStats,
-    RelayTermination, ShutdownSignal, SocksError, audit_context, authorize_and_resolve,
-    connect_any, relay,
+    ShutdownSignal, SocksError, audit_context, authorize_and_resolve, connect_any, relay,
 };
 
 pub(super) struct SessionContext {
@@ -44,7 +43,7 @@ pub(super) async fn serve_session(
     );
     let result = run_socks_session(&mut client, session_id, &context).await;
     let (stats, outcome) = match &result {
-        Ok(relay) => (relay.stats, relay_outcome(relay.termination)),
+        Ok(relay) => (relay.stats, relay.termination.into()),
         Err(error) => (RelayStats::default(), error_outcome(error)),
     };
     context
@@ -141,24 +140,11 @@ async fn run_socks_session(
     relay(
         client,
         upstream,
-        RelayLimits::new(
-            context.limits.idle_timeout,
-            context.limits.body_prefix_bytes,
-            context.limits.read_timeout,
-        ),
+        RelayLimits::from(context.limits),
         shutdown,
-        Some(inspection),
+        inspection,
     )
     .await
-}
-
-const fn relay_outcome(termination: RelayTermination) -> FlowOutcome {
-    match termination {
-        RelayTermination::Completed => FlowOutcome::Completed,
-        RelayTermination::IdleTimeout => FlowOutcome::IdleTimeout,
-        RelayTermination::Shutdown => FlowOutcome::Shutdown,
-        RelayTermination::InspectionBlocked => FlowOutcome::InspectionBlocked,
-    }
 }
 
 const fn error_outcome(error: &ProxyError) -> FlowOutcome {

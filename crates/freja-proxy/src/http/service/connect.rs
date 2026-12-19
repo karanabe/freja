@@ -12,9 +12,8 @@ use tokio::net::TcpStream;
 
 use super::{
     ConnectionTaskHandle, DataPlaneServices, FlowInspector, HttpExchange, HttpService, ProxyBody,
-    ProxyError, RelayLimits, RelayStats, RelayTermination, ShutdownSignal, TargetAuthority,
-    audit_context, headers, intercept::run_intercepted_tunnel, record_action, relay,
-    response::text_response,
+    ProxyError, RelayLimits, RelayStats, ShutdownSignal, TargetAuthority, audit_context, headers,
+    intercept::run_intercepted_tunnel, record_action, relay, response::text_response,
 };
 
 impl HttpService {
@@ -94,11 +93,7 @@ impl HttpService {
         let session_id = self.session_id;
         let tunnel_shutdown = self.shutdown.clone();
         let idle_timeout = self.limits.idle_timeout;
-        let relay_limits = RelayLimits::new(
-            self.limits.idle_timeout,
-            self.limits.body_prefix_bytes,
-            self.limits.read_timeout,
-        );
+        let relay_limits = RelayLimits::from(self.limits);
         let handle = if let Some(interceptor) = self.services.tls_interceptor()
             && interceptor.should_intercept(target.host())
         {
@@ -194,11 +189,11 @@ async fn run_tunnel(
         upstream,
         relay_limits,
         shutdown,
-        Some(inspection),
+        inspection,
     )
     .await;
     let (stats, outcome) = match &result {
-        Ok(relay) => (relay.stats, tunnel_outcome(relay.termination)),
+        Ok(relay) => (relay.stats, relay.termination.into()),
         Err(error) => (RelayStats::default(), tunnel_error_outcome(error)),
     };
     services
@@ -212,14 +207,6 @@ async fn run_tunnel(
         })
         .await?;
     result.map(|_| ())
-}
-const fn tunnel_outcome(termination: RelayTermination) -> FlowOutcome {
-    match termination {
-        RelayTermination::Completed => FlowOutcome::Completed,
-        RelayTermination::IdleTimeout => FlowOutcome::IdleTimeout,
-        RelayTermination::Shutdown => FlowOutcome::Shutdown,
-        RelayTermination::InspectionBlocked => FlowOutcome::InspectionBlocked,
-    }
 }
 
 pub(super) const fn tunnel_error_outcome(error: &ProxyError) -> FlowOutcome {

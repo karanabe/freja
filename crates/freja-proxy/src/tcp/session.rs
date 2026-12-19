@@ -4,7 +4,7 @@ use freja_audit::{AuditEnvelope, AuditEvent, FlowOutcome};
 use freja_domain::{Protocol, RequestedTargetFacts, SessionId, UpstreamEndpoint};
 use tokio::net::TcpStream;
 
-use super::relay::{RelayLimits, RelayResult, RelayStats, RelayTermination, relay};
+use super::relay::{RelayLimits, RelayResult, RelayStats, relay};
 use crate::{
     DataPlaneServices, ProxyError, ProxyLimits, ShutdownSignal,
     destination::{audit_context, authorize_and_resolve, connect_any},
@@ -37,7 +37,7 @@ pub(super) async fn run_static_session(
     )
     .await;
     let (stats, outcome) = match &result {
-        Ok(relay) => (relay.stats, termination_outcome(relay.termination)),
+        Ok(relay) => (relay.stats, relay.termination.into()),
         Err(error) => (RelayStats::default(), error_outcome(error)),
     };
     services
@@ -94,24 +94,11 @@ async fn run_session_inner(
     relay(
         client,
         upstream_stream,
-        RelayLimits::new(
-            limits.idle_timeout,
-            limits.body_prefix_bytes,
-            limits.read_timeout,
-        ),
+        RelayLimits::from(limits),
         shutdown,
-        Some(inspection),
+        inspection,
     )
     .await
-}
-
-const fn termination_outcome(termination: RelayTermination) -> FlowOutcome {
-    match termination {
-        RelayTermination::Completed => FlowOutcome::Completed,
-        RelayTermination::IdleTimeout => FlowOutcome::IdleTimeout,
-        RelayTermination::Shutdown => FlowOutcome::Shutdown,
-        RelayTermination::InspectionBlocked => FlowOutcome::InspectionBlocked,
-    }
 }
 
 const fn error_outcome(error: &ProxyError) -> FlowOutcome {

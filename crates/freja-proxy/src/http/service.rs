@@ -16,7 +16,7 @@ use crate::{
     DataPlaneServices, ProxyError, ProxyLimits, ShutdownSignal,
     destination::{audit_context, record_action},
     inspection::FlowInspector,
-    tcp::relay::{RelayLimits, RelayStats, RelayTermination, relay},
+    tcp::relay::{RelayLimits, RelayStats, relay},
 };
 
 mod body;

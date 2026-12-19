@@ -1,12 +1,12 @@
 use freja_audit::{
     AuditEnvelope, AuditEvent, AuditHookStage, HookOutcome, ManualModificationAction,
 };
-use freja_domain::Direction;
+
 use freja_policy::hook::{
     ChunkMutationPlan, HttpRequestSnapshot, InteractiveDecision, InterceptContext,
 };
 
-use crate::ProxyError;
+use crate::{ProxyError, tcp::TcpDirection};
 
 use super::DataPlaneServices;
 
@@ -54,38 +54,28 @@ impl DataPlaneServices {
         .await?;
         result.map(Some).map_err(ProxyError::Interactive)
     }
+
     pub(crate) async fn run_tcp_hook(
         &self,
         context: freja_audit::AuditContext,
-        direction: Direction,
-        bytes: bytes::Bytes,
+        direction: TcpDirection,
+        bytes: &bytes::Bytes,
     ) -> Result<ChunkMutationPlan, ProxyError> {
         if self.hooks.mode() == freja_domain::HookMode::Disabled {
             return Ok(ChunkMutationPlan::Keep);
         }
         let (stage, result) = match direction {
-            Direction::ClientToUpstream => (
+            TcpDirection::ClientToUpstream => (
                 AuditHookStage::TcpClientChunk,
-                self.hooks.tcp_client_chunk(&bytes).await,
+                self.hooks.tcp_client_chunk(bytes).await,
             ),
-            Direction::UpstreamToClient => (
+            TcpDirection::UpstreamToClient => (
                 AuditHookStage::TcpUpstreamChunk,
-                self.hooks.tcp_upstream_chunk(&bytes).await,
+                self.hooks.tcp_upstream_chunk(bytes).await,
             ),
-            Direction::HttpRequestBody | Direction::HttpResponseBody => {
-                return Ok(ChunkMutationPlan::Keep);
-            }
         };
-        let outcome = if result.is_ok() {
-            HookOutcome::Completed
-        } else {
-            HookOutcome::Failed
-        };
-        self.publish(AuditEnvelope {
-            context,
-            event: AuditEvent::HookExecuted { stage, outcome },
-        })
-        .await?;
+        self.publish_hook_outcome(context, stage, result.is_ok())
+            .await?;
         result.map_err(ProxyError::Hook)
     }
 

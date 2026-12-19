@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
 use freja_audit::{AuditContext, AuditPublisher, UnixMillis};
@@ -15,6 +15,8 @@ use crate::{
 };
 
 use super::DataPlaneServices;
+
+const DISABLED_HOOK_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub(super) struct PolicySnapshot {
@@ -85,7 +87,7 @@ impl DataPlaneServices {
         let hooks = HookRunner::new(
             freja_domain::HookMode::Disabled,
             HookRegistry::default(),
-            std::time::Duration::from_secs(1),
+            DISABLED_HOOK_TIMEOUT,
             HookFailurePolicy::FailClosed,
         );
         let snapshot = PolicySnapshot {

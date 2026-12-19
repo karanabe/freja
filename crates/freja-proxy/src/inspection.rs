@@ -1,10 +1,14 @@
 use freja_domain::{
-    Direction, InspectionMode, Protocol, ReplayFacts, ResolvedTargetFacts, SessionId, TransactionId,
+    Direction, Finding, InspectionMode, Protocol, ReplayFacts, ResolvedTargetFacts, SessionId,
+    TransactionId,
 };
 use freja_policy::StreamScanner;
 use freja_policy::hook::{ChunkMutationPlan, MutationError};
 
-use crate::{DataPlaneServices, ProxyError, destination::record_action, runtime::DecisionSnapshot};
+use crate::{
+    DataPlaneServices, ProxyError, destination::record_action, runtime::DecisionSnapshot,
+    tcp::TcpDirection,
+};
 
 mod http;
 
@@ -18,16 +22,49 @@ pub(crate) struct FlowInspector {
     transaction_id: Option<TransactionId>,
     protocol: Protocol,
     target: Option<ResolvedTargetFacts>,
-    client_to_upstream: StreamScanner,
-    upstream_to_client: StreamScanner,
-    http_request_body: StreamScanner,
-    http_response_body: StreamScanner,
-    captured_bytes: [usize; 4],
-    ui_observed_bytes: [u64; 4],
-    ui_retained_bytes: [usize; 4],
-    ui_truncation_reported: [bool; 4],
     maximum_inspected_bytes: usize,
-    inspected_bytes: [usize; 4],
+    client_to_upstream: DirectionState,
+    upstream_to_client: DirectionState,
+    http_request_body: DirectionState,
+    http_response_body: DirectionState,
+}
+
+/// The scanner and all prefix budgets advance independently for each direction.
+struct DirectionState {
+    scanner: StreamScanner,
+    inspected_bytes: usize,
+    captured_bytes: usize,
+    ui_observed_bytes: u64,
+    ui_retained_bytes: usize,
+    ui_truncation_reported: bool,
+}
+
+impl DirectionState {
+    fn new(decision: &DecisionSnapshot, direction: Direction) -> Self {
+        Self {
+            scanner: decision.inspection().scanner(direction),
+            inspected_bytes: 0,
+            captured_bytes: 0,
+            ui_observed_bytes: 0,
+            ui_retained_bytes: 0,
+            ui_truncation_reported: false,
+        }
+    }
+
+    fn inspect(&mut self, bytes: &[u8], maximum: usize, mode: InspectionMode) -> Vec<Finding> {
+        let count = maximum
+            .saturating_sub(self.inspected_bytes)
+            .min(bytes.len());
+        if count == 0 {
+            return Vec::new();
+        }
+        // Releasing a short preflight prefix also closes the inspection window.
+        self.inspected_bytes = match mode {
+            InspectionMode::Preflight => maximum,
+            InspectionMode::Streaming => self.inspected_bytes + count,
+        };
+        self.scanner.inspect(&bytes[..count])
+    }
 }
 
 impl FlowInspector {
@@ -39,36 +76,32 @@ impl FlowInspector {
         maximum_inspected_bytes: usize,
     ) -> Self {
         let decision = services.decision_snapshot();
-        let client_to_upstream = decision.inspection().scanner(Direction::ClientToUpstream);
-        let upstream_to_client = decision.inspection().scanner(Direction::UpstreamToClient);
-        let http_request_body = decision.inspection().scanner(Direction::HttpRequestBody);
-        let http_response_body = decision.inspection().scanner(Direction::HttpResponseBody);
         Self {
             services,
-            decision,
             session_id,
             transaction_id,
             protocol,
             target: None,
-            client_to_upstream,
-            upstream_to_client,
-            http_request_body,
-            http_response_body,
-            captured_bytes: [0; 4],
-            ui_observed_bytes: [0; 4],
-            ui_retained_bytes: [0; 4],
-            ui_truncation_reported: [false; 4],
             maximum_inspected_bytes,
-            inspected_bytes: [0; 4],
+            client_to_upstream: DirectionState::new(&decision, Direction::ClientToUpstream),
+            upstream_to_client: DirectionState::new(&decision, Direction::UpstreamToClient),
+            http_request_body: DirectionState::new(&decision, Direction::HttpRequestBody),
+            http_response_body: DirectionState::new(&decision, Direction::HttpResponseBody),
+            decision,
+        }
+    }
+
+    fn state(&mut self, direction: Direction) -> &mut DirectionState {
+        match direction {
+            Direction::ClientToUpstream => &mut self.client_to_upstream,
+            Direction::UpstreamToClient => &mut self.upstream_to_client,
+            Direction::HttpRequestBody => &mut self.http_request_body,
+            Direction::HttpResponseBody => &mut self.http_response_body,
         }
     }
 
     pub(crate) fn mode(&self) -> InspectionMode {
         self.decision.inspection_mode()
-    }
-
-    pub(crate) fn uses_preflight(&self) -> bool {
-        self.decision.inspection_mode() == InspectionMode::Preflight
     }
 
     /// Retains the selected connection only for immutable observer events.
@@ -85,27 +118,12 @@ impl FlowInspector {
     ) -> Result<bool, ProxyError> {
         self.publish_ui_prefix(direction, bytes);
         self.capture(direction, bytes).await?;
-        let index = direction_index(direction);
-        let remaining = self
-            .maximum_inspected_bytes
-            .saturating_sub(self.inspected_bytes[index]);
-        let count = remaining.min(bytes.len());
-        if count == 0 {
+        let maximum = self.maximum_inspected_bytes;
+        let mode = self.mode();
+        let findings = self.state(direction).inspect(bytes, maximum, mode);
+        if findings.is_empty() {
             return Ok(true);
         }
-        if self.uses_preflight() {
-            self.inspected_bytes[index] = self.maximum_inspected_bytes;
-        } else {
-            self.inspected_bytes[index] = self.inspected_bytes[index].saturating_add(count);
-        }
-        let inspected = &bytes[..count];
-        let scanner = match direction {
-            Direction::ClientToUpstream => &mut self.client_to_upstream,
-            Direction::UpstreamToClient => &mut self.upstream_to_client,
-            Direction::HttpRequestBody => &mut self.http_request_body,
-            Direction::HttpResponseBody => &mut self.http_response_body,
-        };
-        let findings = scanner.inspect(inspected);
         let context = self
             .decision
             .audit_context(self.session_id, self.transaction_id);
@@ -149,24 +167,25 @@ impl FlowInspector {
     }
 
     fn publish_ui_prefix(&mut self, direction: Direction, bytes: &[u8]) {
-        let index = direction_index(direction);
-        let offset = self.ui_observed_bytes[index];
-        let byte_count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        self.ui_observed_bytes[index] = offset.saturating_add(byte_count);
         let Some(settings) = self.services.ui_capture_settings() else {
             return;
         };
+        let state = self.state(direction);
+        let offset = state.ui_observed_bytes;
+        let byte_count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let observed_bytes = offset.saturating_add(byte_count);
+        state.ui_observed_bytes = observed_bytes;
         let remaining = settings
             .content_bytes()
-            .saturating_sub(self.ui_retained_bytes[index]);
+            .saturating_sub(state.ui_retained_bytes);
         let retained = remaining.min(bytes.len());
-        self.ui_retained_bytes[index] = self.ui_retained_bytes[index].saturating_add(retained);
+        state.ui_retained_bytes = state.ui_retained_bytes.saturating_add(retained);
         let truncated = retained < bytes.len();
-        if retained == 0 && (!truncated || self.ui_truncation_reported[index]) {
+        if retained == 0 && (!truncated || state.ui_truncation_reported) {
             return;
         }
         if truncated {
-            self.ui_truncation_reported[index] = true;
+            state.ui_truncation_reported = true;
         }
         self.services.publish_body_prefix(
             self.session_id,
@@ -174,7 +193,7 @@ impl FlowInspector {
             direction,
             &bytes[..retained],
             offset,
-            self.ui_observed_bytes[index],
+            observed_bytes,
             truncated,
         );
     }
@@ -183,13 +202,13 @@ impl FlowInspector {
         let Some(maximum) = self.services.capture_prefix_bytes() else {
             return Ok(());
         };
-        let index = direction_index(direction);
-        let remaining = maximum.saturating_sub(self.captured_bytes[index]);
+        let state = self.state(direction);
+        let remaining = maximum.saturating_sub(state.captured_bytes);
         let count = remaining.min(bytes.len());
         if count == 0 {
             return Ok(());
         }
-        self.captured_bytes[index] = self.captured_bytes[index].saturating_add(count);
+        state.captured_bytes = state.captured_bytes.saturating_add(count);
         self.services
             .publish_capture(
                 self.decision
@@ -203,17 +222,16 @@ impl FlowInspector {
 
     pub(crate) async fn transform_tcp_chunk(
         &self,
-        direction: Direction,
-        bytes: &[u8],
-        maximum_replacement_bytes: usize,
+        direction: TcpDirection,
+        input: bytes::Bytes,
     ) -> Result<Option<bytes::Bytes>, ProxyError> {
-        let input = bytes::Bytes::copy_from_slice(bytes);
+        let maximum_replacement_bytes = self.maximum_inspected_bytes;
         let context = self
             .decision
             .audit_context(self.session_id, self.transaction_id);
         match self
             .services
-            .run_tcp_hook(context, direction, input.clone())
+            .run_tcp_hook(context, direction, &input)
             .await?
         {
             ChunkMutationPlan::Keep => Ok(Some(input)),
@@ -228,14 +246,5 @@ impl FlowInspector {
             ChunkMutationPlan::Replace(replacement) => Ok(Some(replacement)),
             ChunkMutationPlan::Drop => Ok(None),
         }
-    }
-}
-
-const fn direction_index(direction: Direction) -> usize {
-    match direction {
-        Direction::ClientToUpstream => 0,
-        Direction::UpstreamToClient => 1,
-        Direction::HttpRequestBody => 2,
-        Direction::HttpResponseBody => 3,
     }
 }
