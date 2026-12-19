@@ -14,6 +14,8 @@ share one version and are released together.
 
 - Kept inspection records and executed actions tied to the policy generation
   that produced them across a reload.
+- Closed Repeat connections on cancellation or timeout and made shutdown
+  interrupt stalled response body reads in both inspection modes.
 
 ## 0.3.0
 

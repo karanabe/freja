@@ -235,7 +235,7 @@ impl HttpExchange<'_> {
         shutdown: &mut ShutdownSignal,
     ) -> Result<HttpResponseSnapshot, AttemptError>
     where
-        Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Stream: AsyncRead + AsyncWrite + Unpin,
     {
         let method = request.method().clone();
         let (mut sender, connection) = timeout(
@@ -249,31 +249,28 @@ impl HttpExchange<'_> {
             source,
         })?;
 
-        let connection_task = tokio::spawn(async move {
-            connection.await.map_err(|source| ProxyError::UpstreamHttp {
-                stage: "repeat connection",
-                source,
-            })
-        });
-        let response = tokio::select! {
-            () = shutdown.cancelled() => Err(AttemptError::Category(RepeatFailureCategory::Shutdown)),
-            result = timeout(self.limits.idle_timeout, sender.send_request(request)) => {
-                result
-                    .map_err(|_| AttemptError::Category(RepeatFailureCategory::Upstream))?
-                    .map_err(|source| ProxyError::UpstreamHttp {
-                        stage: "repeat request",
-                        source,
-                    })
-                    .map_err(AttemptError::Proxy)
-            }
+        // Drive the one-shot connection in this task so errors, cancellation
+        // and timeouts always drop it. Hyper can finish while buffered frames
+        // are still available to the response consumer.
+        let attempt = async {
+            let response = tokio::select! {
+                () = shutdown.cancelled() => return Err(ProxyError::Shutdown.into()),
+                result = timeout(self.limits.idle_timeout, sender.send_request(request)) => {
+                    result.map_err(|_| ProxyError::UpstreamResponseTimedOut)?
+                        .map_err(|source| ProxyError::UpstreamHttp {
+                            stage: "repeat request",
+                            source,
+                        })?
+                }
+            };
+            self.repeat_response(response, target, &method, shutdown)
+                .await
         };
-        let result = match response {
-            Ok(response) => self.repeat_response(response, target, &method).await,
-            Err(error) => Err(error),
-        };
-        connection_task.abort();
-        let _join_result = connection_task.await;
-        result
+        tokio::pin!(attempt);
+        tokio::select! {
+            result = &mut attempt => result,
+            _ = connection => attempt.await,
+        }
     }
 
     async fn repeat_response(
@@ -281,6 +278,7 @@ impl HttpExchange<'_> {
         response: Response<Incoming>,
         target: &ResolvedTargetFacts,
         method: &Method,
+        shutdown: &mut ShutdownSignal,
     ) -> Result<HttpResponseSnapshot, AttemptError> {
         let (parts, body) = self.prepare_response(response, target, method).await?;
         let maximum = self.services.ui_capture_settings().map_or(
@@ -291,20 +289,29 @@ impl HttpExchange<'_> {
         if let Some(body) = body {
             let mut inspection = self.inspector(target);
             if inspection.uses_preflight() {
-                let bytes = collect_bounded(
+                let read = collect_bounded(
                     body,
                     self.limits.body_prefix_bytes,
                     self.limits.read_timeout,
-                )
-                .await?;
+                );
+                let bytes = tokio::select! {
+                    () = shutdown.cancelled() => return Err(ProxyError::Shutdown.into()),
+                    result = read => result?,
+                };
                 let transformed = inspection
                     .preflight_http_body(Direction::HttpResponseBody, bytes)
                     .await?
                     .ok_or(AttemptError::Category(RepeatFailureCategory::Inspection))?;
                 retained.record(&transformed);
             } else {
-                self.stream_repeat_response(body, inspection, &parts.headers, &mut retained)
-                    .await?;
+                self.stream_repeat_response(
+                    body,
+                    inspection,
+                    &parts.headers,
+                    &mut retained,
+                    shutdown,
+                )
+                .await?;
             }
         }
         Ok(retained.into_snapshot(parts))
@@ -316,15 +323,18 @@ impl HttpExchange<'_> {
         mut inspection: FlowInspector,
         response_headers: &http::HeaderMap,
         retained: &mut RetainedBody,
+        shutdown: &mut ShutdownSignal,
     ) -> Result<(), AttemptError> {
         let decoded_replacement_allowed = !response_headers.contains_key(header::CONTENT_ENCODING);
         if self.services.hooks().may_mutate_response_body() && !decoded_replacement_allowed {
             return Err(AttemptError::Category(RepeatFailureCategory::Inspection));
         }
         loop {
-            let frame = timeout(self.limits.read_timeout, body.frame())
-                .await
-                .map_err(|_| ProxyError::UpstreamResponseTimedOut)?;
+            let frame = tokio::select! {
+                () = shutdown.cancelled() => return Err(ProxyError::Shutdown.into()),
+                result = timeout(self.limits.read_timeout, body.frame()) => result,
+            }
+            .map_err(|_| ProxyError::UpstreamResponseTimedOut)?;
             let Some(frame) = frame else {
                 break;
             };

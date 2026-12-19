@@ -231,6 +231,46 @@ async fn repeat_preflight_counts_the_full_replacement_before_ui_truncation() {
 }
 
 #[tokio::test]
+async fn repeat_shutdown_closes_stalled_response_in_both_inspection_modes() {
+    for mode in [InspectionMode::Preflight, InspectionMode::Streaming] {
+        let (services, mut audit) =
+            inspected_services_in_mode(Direction::HttpResponseBody, EnforcementMode::Enforce, mode);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (commands, receiver) = mpsc::channel(1);
+        let (results, _results) = mpsc::channel(1);
+        let (shutdown, signal) = shutdown_channel();
+        let worker = tokio::spawn(
+            HttpRepeatExecutor::new(receiver, results, services, limits()).run(signal),
+        );
+        commands
+            .send(get_request(format!(
+                "http://{}/",
+                listener.local_addr().unwrap()
+            )))
+            .await
+            .unwrap();
+        let mut upstream = partial_response(listener, &mut audit, |event| matches!(
+            event, AuditEvent::AclEvaluated { decision } if decision.trace().evaluated_stage == PolicyStage::HttpResponse
+        )).await;
+        stop_proxy(shutdown, worker).await;
+        assert_eq!(
+            timeout(Duration::from_secs(1), upstream.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(collect_events(&mut audit).iter().any(|event| matches!(
+            event.event,
+            AuditEvent::FlowClosed {
+                outcome: FlowOutcome::RepeatShutdown,
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
 async fn repeat_stream_keeps_the_scanners_generation_through_reload() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let command = get_request(format!("http://{}/", listener.local_addr().unwrap()));
