@@ -46,6 +46,19 @@ impl fmt::Display for MutationError {
 
 impl Error for MutationError {}
 
+/// Counts parsed fields against the shared proxy and editor header budget.
+/// Each value costs one normalized field line, including repeated names.
+/// The start line and final blank line are excluded.
+pub fn header_budget_bytes(headers: &HeaderMap) -> usize {
+    const FIELD_OVERHEAD: usize = b": ".len() + b"\r\n".len();
+    headers.iter().fold(0_usize, |total, (name, value)| {
+        total
+            .saturating_add(name.as_str().len())
+            .saturating_add(value.as_bytes().len())
+            .saturating_add(FIELD_OVERHEAD)
+    })
+}
+
 /// Applies typed headers and reconstructs body framing after replacement.
 ///
 /// # Errors

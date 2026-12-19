@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, error::Error, fmt};
 
 use freja_domain::SanitizedHeaders;
+use freja_policy::hook::header_budget_bytes;
 use http::{HeaderMap, HeaderName, header};
 
 /// Ambiguous framing, invalid connection tokens, or configured header budget overflow.
@@ -45,7 +46,7 @@ impl fmt::Display for HeaderError {
 impl Error for HeaderError {}
 
 pub(super) fn validate(headers: &HeaderMap, maximum: usize) -> Result<(), HeaderError> {
-    let observed = header_size(headers);
+    let observed = header_budget_bytes(headers);
     if observed > maximum {
         return Err(HeaderError::BudgetExceeded { observed, maximum });
     }
@@ -77,7 +78,7 @@ pub(super) fn strip_hop_by_hop(headers: &mut HeaderMap) -> Result<(), HeaderErro
         .get_all(header::CONNECTION)
         .iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .map(trim_ascii)
+        .map(<[u8]>::trim_ascii)
         .filter(|token| !token.is_empty())
         .map(|token| HeaderName::from_bytes(token).map_err(|_| HeaderError::InvalidConnectionToken))
         .collect::<Result<Vec<_>, _>>()?;
@@ -141,24 +142,18 @@ pub(super) fn presentation_headers(headers: &HeaderMap) -> Vec<(String, Vec<u8>)
         .collect()
 }
 
-fn header_size(headers: &HeaderMap) -> usize {
-    headers.iter().fold(0_usize, |total, (name, value)| {
-        total
-            .saturating_add(name.as_str().len())
-            .saturating_add(value.as_bytes().len())
-            .saturating_add(4)
-    })
-}
-
 fn validate_transfer_encoding(headers: &HeaderMap) -> Result<(), HeaderError> {
-    let tokens = headers
+    let mut tokens = headers
         .get_all(header::TRANSFER_ENCODING)
         .iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .map(trim_ascii)
-        .filter(|token| !token.is_empty())
-        .collect::<Vec<_>>();
-    if tokens.len() != 1 || !tokens[0].eq_ignore_ascii_case(b"chunked") {
+        .map(<[u8]>::trim_ascii)
+        .filter(|token| !token.is_empty());
+    if !tokens
+        .next()
+        .is_some_and(|token| token.eq_ignore_ascii_case(b"chunked"))
+        || tokens.next().is_some()
+    {
         return Err(HeaderError::UnsupportedTransferEncoding);
     }
     Ok(())
@@ -169,8 +164,7 @@ fn validate_content_length(headers: &HeaderMap) -> Result<(), HeaderError> {
         .get_all(header::CONTENT_LENGTH)
         .iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .map(trim_ascii)
-        .collect::<Vec<_>>();
+        .map(<[u8]>::trim_ascii);
     let mut expected = None;
     for value in values {
         if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
@@ -186,16 +180,6 @@ fn validate_content_length(headers: &HeaderMap) -> Result<(), HeaderError> {
         expected = Some(parsed);
     }
     Ok(())
-}
-
-fn trim_ascii(mut value: &[u8]) -> &[u8] {
-    while value.first().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[1..];
-    }
-    while value.last().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[..value.len() - 1];
-    }
-    value
 }
 
 #[cfg(test)]

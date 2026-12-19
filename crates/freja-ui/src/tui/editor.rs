@@ -8,7 +8,7 @@ use std::{
 use freja_policy::hook::{
     BodyMutationPlan, DecodedBody, HeadMutationPlan, HeaderMutation, HttpRequestMutationPlan,
     HttpRequestSnapshot, InteractiveDecision, MutationError, apply_head_mutation,
-    normalize_replaced_body_headers,
+    header_budget_bytes, normalize_replaced_body_headers,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Version, header};
 use vim_navigation::{
@@ -17,7 +17,8 @@ use vim_navigation::{
 
 pub(super) use vim_navigation::Mode as EditorMode;
 
-const HEADER_CAPACITY_EXCLUDES_REQUEST_LINE: usize = 1;
+const DRAFT_HEAD_SEPARATOR: &str = "\n\n";
+const HTTP_1_1_MINOR_VERSION: u8 = 1;
 const MINIMUM_HEADER_CAPACITY: usize = 1;
 
 #[derive(Debug)]
@@ -141,7 +142,7 @@ impl RequestEditor {
             .maximum_head_bytes
             .saturating_add(snapshot.maximum_body_bytes)
             .saturating_add(start_line.len())
-            .saturating_add(2);
+            .saturating_add(DRAFT_HEAD_SEPARATOR.len());
         if buffer.len() > maximum_document_bytes {
             return Err(RequestEditError::DocumentTooLarge {
                 actual: buffer.len(),
@@ -265,33 +266,44 @@ impl RequestEditor {
         self.move_cursor(MotionKind::Down);
     }
 
-    pub(super) fn submission(&self) -> Result<RequestEditSubmission, RequestEditError> {
-        let document = self.buffer.text();
-        let (wire, body_offset, header_capacity) = wire_request(&document)?;
+    /// Normalize line endings only for the local head parser. The body stays
+    /// byte-for-byte identical to the text after the first blank line.
+    fn parse_draft(&self, document: &str) -> Result<(HeaderMap, Vec<u8>), RequestEditError> {
+        let (head, body) = document
+            .split_once(DRAFT_HEAD_SEPARATOR)
+            .ok_or(RequestEditError::Incomplete)?;
+        // Each newline after the start line introduces one header.
+        let header_capacity = head.matches('\n').count().max(MINIMUM_HEADER_CAPACITY);
+        let mut normalized = head.replace('\n', "\r\n");
+        normalized.push_str("\r\n\r\n");
         let mut parsed_headers = vec![httparse::EMPTY_HEADER; header_capacity];
         let mut parsed = httparse::Request::new(&mut parsed_headers);
-        let parsed_head_bytes = match parsed.parse(&wire).map_err(RequestEditError::Parse)? {
-            httparse::Status::Complete(bytes) => bytes,
-            httparse::Status::Partial => return Err(RequestEditError::Incomplete),
-        };
-        if parsed_head_bytes != body_offset {
-            return Err(RequestEditError::Incomplete);
+        match parsed
+            .parse(normalized.as_bytes())
+            .map_err(RequestEditError::Parse)?
+        {
+            httparse::Status::Complete(bytes) if bytes == normalized.len() => {}
+            _ => return Err(RequestEditError::Incomplete),
         }
         if parsed.method != Some(self.original_method.as_str())
             || parsed.path != Some(self.original_target.as_str())
-            || parsed.version != Some(1)
+            || parsed.version != Some(HTTP_1_1_MINOR_VERSION)
         {
             return Err(RequestEditError::ChangedStartLine);
         }
-        let body = wire[body_offset..].to_vec();
         if body.len() > self.maximum_body_bytes {
             return Err(RequestEditError::BodyTooLarge {
                 actual: body.len(),
                 maximum: self.maximum_body_bytes,
             });
         }
-        let desired_headers = parsed_header_map(&parsed)?;
-        validate_header_budget(&desired_headers, self.maximum_head_bytes)?;
+        let headers = parsed_header_map(&parsed)?;
+        validate_header_budget(&headers, self.maximum_head_bytes)?;
+        Ok((headers, body.as_bytes().to_vec()))
+    }
+
+    pub(super) fn submission(&self) -> Result<RequestEditSubmission, RequestEditError> {
+        let (desired_headers, body) = self.parse_draft(&self.buffer.text())?;
         let head = header_diff(&self.original_headers, &desired_headers);
         let mut validated = self.original_headers.clone();
         apply_head_mutation(&mut validated, &head).map_err(RequestEditError::Mutation)?;
@@ -394,25 +406,6 @@ impl RequestEditor {
     }
 }
 
-fn wire_request(document: &str) -> Result<(Vec<u8>, usize, usize), RequestEditError> {
-    let separator = document.find("\n\n").ok_or(RequestEditError::Incomplete)?;
-    let body_start = separator.saturating_add(2);
-    let mut wire = Vec::with_capacity(document.len().saturating_add(separator));
-    let mut line_count = 0_usize;
-    for line in document[..separator].split('\n') {
-        line_count = line_count.saturating_add(1);
-        wire.extend_from_slice(line.as_bytes());
-        wire.extend_from_slice(b"\r\n");
-    }
-    wire.extend_from_slice(b"\r\n");
-    let body_offset = wire.len();
-    wire.extend_from_slice(&document.as_bytes()[body_start..]);
-    let header_capacity = line_count
-        .saturating_sub(HEADER_CAPACITY_EXCLUDES_REQUEST_LINE)
-        .max(MINIMUM_HEADER_CAPACITY);
-    Ok((wire, body_offset, header_capacity))
-}
-
 fn parsed_header_map(parsed: &httparse::Request<'_, '_>) -> Result<HeaderMap, RequestEditError> {
     let mut headers = HeaderMap::new();
     for header in parsed.headers.iter() {
@@ -460,12 +453,7 @@ fn header_values(headers: &HeaderMap, name: &HeaderName) -> Vec<Vec<u8>> {
 }
 
 fn validate_header_budget(headers: &HeaderMap, maximum: usize) -> Result<(), RequestEditError> {
-    let actual = headers.iter().fold(0_usize, |total, (name, value)| {
-        total
-            .saturating_add(name.as_str().len())
-            .saturating_add(value.as_bytes().len())
-            .saturating_add(4)
-    });
+    let actual = header_budget_bytes(headers);
     if actual > maximum {
         return Err(RequestEditError::HeadTooLarge { actual, maximum });
     }
@@ -592,6 +580,15 @@ mod tests {
                 .iter()
                 .any(|(name, value)| { name == "content-length" && value.as_slice() == b"12" })
         );
+    }
+
+    #[test]
+    fn draft_preserves_blank_lines_and_utf8_in_the_body() {
+        let editor = RequestEditor::new(&snapshot()).unwrap();
+        let (_, body) = editor
+            .parse_draft("POST /submit HTTP/1.1\n\nfirst\n\n日本語\n")
+            .unwrap();
+        assert_eq!(body, "first\n\n日本語\n".as_bytes());
     }
 
     #[test]

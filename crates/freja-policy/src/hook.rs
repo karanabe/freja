@@ -43,7 +43,7 @@ pub use interactive::{
 };
 pub use mutation::{
     MutationError, apply_body_mutation, apply_head_mutation, apply_http_mutation,
-    normalize_replaced_body_headers,
+    header_budget_bytes, normalize_replaced_body_headers,
 };
 pub use repeat::{
     HttpResponseSnapshot, RepeatFailureCategory, RepeatOutcome, RepeatRequest, RepeatResult,
@@ -70,6 +70,18 @@ mod tests {
         HttpRequestSnapshot, InteractiveBroker, InterceptContext, InterceptError,
         InterceptTimeoutPolicy, MutationError, WireBody, apply_head_mutation, apply_http_mutation,
     };
+
+    #[test]
+    fn header_budget_counts_each_field_line_including_empty_values() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(super::header_budget_bytes(&headers), 0);
+        headers.append("x-demo", HeaderValue::from_static("one"));
+        headers.append("x-demo", HeaderValue::from_static(""));
+        assert_eq!(
+            super::header_budget_bytes(&headers),
+            b"x-demo: one\r\nx-demo: \r\n".len()
+        );
+    }
 
     struct CountingHook(Arc<AtomicUsize>);
 
