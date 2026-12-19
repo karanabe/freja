@@ -3,15 +3,23 @@
 All notable changes to Freja are documented here. The seven published crates
 share one version and are released together.
 
-## Unreleased
+## 0.3.1
 
 ### Changed
 
 - Shared HTTP policy checks, automatic hooks, body inspection and audit
   publication across plain forwarding, intercepted HTTP and Repeat.
+- Unified header size accounting in the proxy and request editor, and grouped
+  inspection and capture limits by traffic direction.
 
 ### Fixed
 
+- Rejected empty, zero and out-of-range explicit ports before destination
+  checks. HTTP and HTTPS defaults apply only when the port is absent.
+- Kept edits tied to the original paused request when new traffic arrives
+  and released expired pause snapshots.
+- Drained owned tasks and restored the terminal on shutdown even when the
+  audit writer or signal handler fails.
 - Kept inspection records and executed actions tied to the policy generation
   that produced them across a reload.
 - Closed Repeat connections on cancellation or timeout and made shutdown
