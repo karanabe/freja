@@ -6,13 +6,22 @@ use std::{
 };
 
 use freja::{AppError, AppResult, ResultExt};
-use freja_audit::{AuditEvent, AuditRecord, AuditSchemaVersion, RecordHash};
+use freja_audit::{AuditEvent, AuditRecord, AuditSchemaVersion, RecordHash, SignedCheckpoint};
 use freja_config::CompiledConfig;
-use freja_domain::{Decision, Direction, Protocol, ReplayFacts, SessionId, TransactionId};
+use freja_domain::{
+    AuditSequence, Decision, Direction, Protocol, ReplayFacts, SessionId, TransactionId,
+};
 use freja_policy::{PolicyFacts, StreamScanner};
 use tracing::info;
 
 use super::MAXIMUM_REPLAY_LINE_BYTES;
+
+/// The last verified record is the only valid predecessor of the next line.
+#[derive(Clone, Copy)]
+struct ChainTip {
+    sequence: AuditSequence,
+    hash: RecordHash,
+}
 
 pub(super) fn replay_audit(
     audit_path: &PathBuf,
@@ -27,13 +36,12 @@ pub(super) fn replay_audit(
     })?;
     let file = File::open(audit_path)
         .with_context(|| format!("could not open audit segment {}", audit_path.display()))?;
-    let mut expected_sequence = 1_u64;
-    let mut previous_hash: Option<RecordHash> = None;
+    let mut previous: Option<ChainTip> = None;
     let mut decisions = 0_u64;
     let expected_checkpoint_key = checkpoint_public_key
         .map(parse_checkpoint_public_key)
         .transpose()?;
-    let mut verified_checkpoints = 0_u64;
+    let mut verified_checkpoint = false;
     let mut scanners = HashMap::<ReplayStreamKey, StreamScanner>::new();
     let mut reader = BufReader::new(file);
     let mut line_number = 0_usize;
@@ -43,8 +51,12 @@ pub(super) fn replay_audit(
             .with_context(|| format!("invalid audit JSON at line {line_number}"))?;
         validate_replay_schema(record.schema_version(), line_number)?;
         validate_replay_event_schema(record.schema_version(), record.event(), line_number)?;
-        if record.sequence().get() != expected_sequence
-            || record.previous_hash() != previous_hash
+        let expected_sequence = match previous {
+            None => Some(AuditSequence::FIRST),
+            Some(tip) => tip.sequence.checked_next(),
+        };
+        if Some(record.sequence()) != expected_sequence
+            || record.previous_hash() != previous.map(|tip| tip.hash)
             || !record.verifies_hash()
         {
             return Err(AppError::msg(format!(
@@ -54,28 +66,29 @@ pub(super) fn replay_audit(
         if let AuditEvent::SignedCheckpoint { checkpoint } = record.event() {
             let key_matches =
                 expected_checkpoint_key.is_none_or(|expected| checkpoint.public_key() == &expected);
-            let covers_chain = previous_hash.is_some_and(|hash| {
-                checkpoint.covers_sequence().get() == expected_sequence.saturating_sub(1)
-                    && checkpoint.record_hash() == hash
+            let covers_chain = previous.is_some_and(|tip| {
+                checkpoint.covers_sequence() == tip.sequence && checkpoint.record_hash() == tip.hash
             });
             if !checkpoint.verifies() || !key_matches || !covers_chain {
                 return Err(AppError::msg(format!(
                     "audit checkpoint verification failed at line {line_number}"
                 )));
             }
-            verified_checkpoints = verified_checkpoints.saturating_add(1);
+            verified_checkpoint = true;
         }
         decisions = decisions.saturating_add(replay_record(&compiled, &record, &mut scanners)?);
-        previous_hash = Some(record.record_hash());
-        expected_sequence = expected_sequence.saturating_add(1);
+        previous = Some(ChainTip {
+            sequence: record.sequence(),
+            hash: record.record_hash(),
+        });
     }
-    if expected_checkpoint_key.is_some() && verified_checkpoints == 0 {
+    if expected_checkpoint_key.is_some() && !verified_checkpoint {
         return Err(AppError::msg(
             "audit segment contains no checkpoint from the required public key",
         ));
     }
     info!(
-        records = expected_sequence.saturating_sub(1),
+        records = previous.map_or(0, |tip| tip.sequence.get()),
         decisions, "offline replay completed"
     );
     Ok(())
@@ -112,7 +125,7 @@ pub(super) fn read_bounded_replay_line(
     reader: &mut impl BufRead,
     maximum_bytes: usize,
 ) -> AppResult<Option<String>> {
-    let maximum_with_line_ending = maximum_bytes.saturating_add(2);
+    let maximum_with_line_ending = maximum_bytes.saturating_add(b"\r\n".len());
     let mut bytes = Vec::new();
     let mut limited = reader.take(u64::try_from(maximum_with_line_ending).unwrap_or(u64::MAX));
     let count = limited
@@ -137,11 +150,14 @@ pub(super) fn read_bounded_replay_line(
         .map(Some)
 }
 
-fn parse_checkpoint_public_key(value: &str) -> AppResult<[u8; 32]> {
+fn parse_checkpoint_public_key(value: &str) -> AppResult<[u8; SignedCheckpoint::PUBLIC_KEY_BYTES]> {
     let decoded = hex::decode(value).context("checkpoint public key is not hexadecimal")?;
-    decoded
-        .try_into()
-        .map_err(|_| AppError::msg("checkpoint public key must contain exactly 32 bytes"))
+    decoded.try_into().map_err(|_| {
+        AppError::msg(format!(
+            "checkpoint public key must contain exactly {} bytes",
+            SignedCheckpoint::PUBLIC_KEY_BYTES
+        ))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,7 +204,7 @@ fn replay_record(
             let mut count = 0_u64;
             for finding in scanner.inspect(&bytes) {
                 let decision = compiled.inspection().evaluate(&finding, *protocol);
-                emit_replay_decision(record, "captured-prefix", &decision)?;
+                emit_replay_decision(record, ReplaySource::CapturedPrefix, &decision)?;
                 count = count.saturating_add(1);
             }
             Ok(count)
@@ -218,47 +234,60 @@ fn replay_facts(
     record: &AuditRecord,
     facts: &ReplayFacts,
 ) -> AppResult<u64> {
-    let decisions = match facts {
-        ReplayFacts::Requested(facts) => {
-            vec![compiled.policy().evaluate(PolicyFacts::Requested(facts))]
-        }
+    let policy = compiled.policy();
+    let mut count = 0;
+    let mut emit = |decision: Decision| -> AppResult<()> {
+        emit_replay_decision(record, ReplaySource::RecordedFacts, &decision)?;
+        count += 1;
+        Ok(())
+    };
+    match facts {
+        ReplayFacts::Requested(facts) => emit(policy.evaluate(PolicyFacts::Requested(facts)))?,
         ReplayFacts::Resolved(facts) => {
-            let mut decisions = Vec::with_capacity(2);
             if let Some(decision) = compiled
                 .destination_guard()
-                .evaluate(compiled.policy().generation(), facts)
+                .evaluate(policy.generation(), facts)
             {
-                decisions.push(decision);
+                emit(decision)?;
             }
-            decisions.push(compiled.policy().evaluate(PolicyFacts::Resolved(facts)));
-            decisions
+            emit(policy.evaluate(PolicyFacts::Resolved(facts)))?;
         }
-        ReplayFacts::HttpRequest(facts) => {
-            vec![compiled.policy().evaluate(PolicyFacts::HttpRequest(facts))]
-        }
+        ReplayFacts::HttpRequest(facts) => emit(policy.evaluate(PolicyFacts::HttpRequest(facts)))?,
         ReplayFacts::HttpResponse(facts) => {
-            vec![compiled.policy().evaluate(PolicyFacts::HttpResponse(facts))]
+            emit(policy.evaluate(PolicyFacts::HttpResponse(facts)))?;
         }
         ReplayFacts::Finding { finding, protocol } => {
-            vec![compiled.inspection().evaluate(finding, *protocol)]
+            emit(compiled.inspection().evaluate(finding, *protocol))?;
         }
-    };
-    for decision in &decisions {
-        emit_replay_decision(record, "recorded-facts", decision)?;
     }
-    Ok(u64::try_from(decisions.len()).unwrap_or(u64::MAX))
+    Ok(count)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ReplaySource {
+    RecordedFacts,
+    CapturedPrefix,
+}
+
+impl ReplaySource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecordedFacts => "recorded-facts",
+            Self::CapturedPrefix => "captured-prefix",
+        }
+    }
 }
 
 fn emit_replay_decision(
     record: &AuditRecord,
-    source: &'static str,
+    source: ReplaySource,
     decision: &Decision,
 ) -> AppResult<()> {
     let output = serde_json::json!({
         "source_sequence": record.sequence(),
         "session_id": record.session_id(),
         "transaction_id": record.transaction_id(),
-        "source": source,
+        "source": source.as_str(),
         "decision": decision,
     });
     let output = serde_json::to_string(&output).context("could not serialize replay decision")?;

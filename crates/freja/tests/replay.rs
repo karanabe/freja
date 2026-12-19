@@ -23,6 +23,74 @@ fn replay_verifies_and_evaluates_recorded_facts() {
     let audit_path = directory.join("audit.jsonl");
     let config_path = directory.join("candidate.toml");
 
+    let (segment, public_key) = signed_segment(session_id);
+    fs::write(&audit_path, segment).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+            [policy]
+            generation = 99
+            default_action = "allow"
+
+            [inspection]
+            mode = "streaming"
+
+            [[inspection.patterns]]
+            detector_id = "replay-signature"
+            rule_id = "deny-replay-signature"
+            pattern_hex = "4d414c57415245"
+            directions = ["client-to-upstream"]
+            action = "deny"
+
+            [[listeners]]
+            kind = "http-forward"
+            bind = "127.0.0.1:8080"
+        "#,
+    )
+    .unwrap();
+
+    let output = run_replay(&audit_path, &config_path, &public_key);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\"source\":\"recorded-facts\""));
+    assert!(stdout.contains("\"source\":\"captured-prefix\""));
+    assert!(stdout.contains("deny-replay-signature"));
+    assert!(stdout.contains("\"policy_generation\":99"));
+
+    let rejected = run_replay(&audit_path, &config_path, &"00".repeat(32));
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("checkpoint verification failed"));
+
+    let audit = fs::read_to_string(&audit_path).unwrap();
+    let repeated_path = directory.join("repeated.jsonl");
+    let first_line = audit.lines().next().unwrap();
+    fs::write(&repeated_path, format!("{first_line}\n{audit}")).unwrap();
+    let rejected = run_replay(&repeated_path, &config_path, &public_key);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("audit integrity verification failed at line 2")
+    );
+
+    let unsupported_path = directory.join("unsupported-schema.jsonl");
+    let unsupported = audit.replacen("\"schema_version\":2", "\"schema_version\":3", 1);
+    assert_ne!(unsupported, audit);
+    fs::write(&unsupported_path, unsupported).unwrap();
+    let rejected = run_replay(&unsupported_path, &config_path, &public_key);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("unsupported audit schema version 3 at line 1")
+    );
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+fn signed_segment(session_id: SessionId) -> (Vec<u8>, String) {
     let mut sink = JsonlAuditSink::new(Vec::new(), Redactor::new(Vec::new()));
     let first = sink
         .write_event(
@@ -70,60 +138,7 @@ fn replay_verifies_and_evaluates_recorded_facts() {
         },
     )
     .unwrap();
-    fs::write(&audit_path, sink.into_inner()).unwrap();
-    fs::write(
-        &config_path,
-        r#"
-            [policy]
-            generation = 99
-            default_action = "allow"
-
-            [inspection]
-            mode = "streaming"
-
-            [[inspection.patterns]]
-            detector_id = "replay-signature"
-            rule_id = "deny-replay-signature"
-            pattern_hex = "4d414c57415245"
-            directions = ["client-to-upstream"]
-            action = "deny"
-
-            [[listeners]]
-            kind = "http-forward"
-            bind = "127.0.0.1:8080"
-        "#,
-    )
-    .unwrap();
-
-    let output = run_replay(&audit_path, &config_path, &public_key);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("\"source\":\"recorded-facts\""));
-    assert!(stdout.contains("\"source\":\"captured-prefix\""));
-    assert!(stdout.contains("deny-replay-signature"));
-    assert!(stdout.contains("\"policy_generation\":99"));
-
-    let rejected = run_replay(&audit_path, &config_path, &"00".repeat(32));
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("checkpoint verification failed"));
-
-    let unsupported_path = directory.join("unsupported-schema.jsonl");
-    let audit = fs::read_to_string(&audit_path).unwrap();
-    let unsupported = audit.replacen("\"schema_version\":2", "\"schema_version\":3", 1);
-    assert_ne!(unsupported, audit);
-    fs::write(&unsupported_path, unsupported).unwrap();
-    let rejected = run_replay(&unsupported_path, &config_path, &public_key);
-    assert!(!rejected.status.success());
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr)
-            .contains("unsupported audit schema version 3 at line 1")
-    );
-
-    fs::remove_dir_all(directory).unwrap();
+    (sink.into_inner(), public_key)
 }
 
 fn run_replay(audit_path: &Path, config_path: &Path, public_key: &str) -> Output {
