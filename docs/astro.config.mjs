@@ -67,7 +67,7 @@ export default defineConfig({
 						{ slug: 'use-cases' },
 						{
 							label: 'HTTP/1.1 browser form lab',
-							translations: { ja: 'HTTP/1.1 browserフォームlab' },
+							translations: { ja: 'ブラウザーのフォーム実習' },
 							items: [{ autogenerate: { directory: 'use-cases/browser-form-lab' } }],
 						},
 					],

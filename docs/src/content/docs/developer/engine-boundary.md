@@ -1,8 +1,8 @@
 ---
 title: Engine and protocol boundaries
-description: How Tokio, Pingora ServerApp, Hyper, CONNECT, and relay ownership fit together.
+description: Find the owner of a connection, the HTTP parser and the point where CONNECT becomes a tunnel.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-12-20
 tags:
   - architecture
   - pingora
@@ -11,9 +11,7 @@ sidebar:
   order: 2
 ---
 
-Protocol semantics and security decisions are framework-independent. Runtime
-lifecycle implementations are isolated, but are not currently interchangeable
-behind one listener trait.
+Start with the failure you need to handle. A malformed request belongs to the HTTP path. A connection failure after CONNECT success belongs to the tunnel. The distinction determines whether an HTTP error can still be sent.
 
 ## Runtime adapters
 
@@ -78,11 +76,12 @@ and drain them.
 
 ## Relay ownership
 
-Static TCP, SOCKS5, blind CONNECT, and decrypted TLS relay use bounded
-directional processing. Each direction owns scanner and hook state, applies
-idle timeout, counts bytes, and observes shutdown. TCP preflight holds no more
-than the configured prefix and releases a benign short prefix after the
-configured read timeout; streaming cannot retract bytes already sent.
+Static TCP, SOCKS5 and blind CONNECT use bounded relay processing. Each direction
+owns scanner and hook state, applies the idle timeout, counts bytes and observes
+shutdown. Intercepted HTTP goes through Hyper's HTTP/1.1 or HTTP/2 handling.
+
+TCP preflight holds at most the configured prefix and releases a benign short
+prefix after the read timeout. Streaming cannot retract bytes already sent.
 
 When adding a listener, reuse the destination authorization and relay
 boundaries. Do not create a path that selects one DNS answer before all answers

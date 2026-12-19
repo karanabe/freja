@@ -1,8 +1,8 @@
 ---
 title: Development and testing
-description: Workspace layout, validation gates, integration tests, fuzz targets, and documentation workflow.
+description: Run the workspace checks, verify the browser example and test rule details across a policy reload.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 tags:
   - testing
   - contributing
@@ -14,11 +14,13 @@ sidebar:
 Freja uses Rust edition 2024. The workspace's minimum declared and validated
 Rust version is 1.98. Pingora compatibility is fixed at 0.8.1.
 
+For [browser checks](#browser-form-fixture) use the separate example workspace. For the [rule inspection lab](#rule-inspection-lab) keep a copy of the configuration so you can change it while the proxy runs.
+
 ## Required gates
 
 Run all gates before declaring a milestone complete:
 
-```sh
+```sh wrap
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
@@ -76,11 +78,11 @@ bounded status, redirect, delay, streaming, and fixed-size response routes.
 With Freja using `examples/config/headless/freja.toml`, run these in separate
 terminals:
 
-```sh
+```sh wrap
 cargo run --manifest-path examples/http-test-server/Cargo.toml
 cargo run -p freja -- run --config examples/config/headless/freja.toml
 curl --noproxy "" --proxy http://127.0.0.1:8080 \
-  http://127.0.0.1:3001/get?name=freja
+  'http://127.0.0.1:3001/get?name=freja'
 curl --noproxy "" --proxy http://127.0.0.1:8080 \
   http://127.0.0.1:3001/post --data 'hello through Freja'
 ```
@@ -110,7 +112,7 @@ existing JSON and curl routes remain available.
 
 The example is outside the seven-crate workspace and needs its own gates:
 
-```sh
+```sh wrap
 cargo fmt --manifest-path examples/http-test-server/Cargo.toml -- --check
 cargo clippy --manifest-path examples/http-test-server/Cargo.toml --all-targets --all-features -- -D warnings
 cargo test --manifest-path examples/http-test-server/Cargo.toml --all-features
@@ -126,7 +128,7 @@ and stopped-origin controls. It does not drive TUI keys.
 
 With Node.js 22+ and pnpm 11+, run the browser tests:
 
-```sh
+```sh wrap
 cd examples/http-test-server
 pnpm install --frozen-lockfile
 pnpm exec playwright install chromium
@@ -151,7 +153,7 @@ real embedded `/lab` page after changing its controls or layout. With the pinned
 example Playwright dependency, Chromium and host libraries installed as above,
 run these commands **from the repository root**:
 
-```sh
+```sh wrap
 cargo build --manifest-path examples/http-test-server/Cargo.toml
 node docs/scripts/capture-browser-form-lab.mjs
 (cd docs && pnpm check)
@@ -175,7 +177,7 @@ unsent origin screenshot does not establish traversal through Freja.
 The TUI ASCII map is a representative Traffic/Pretty/Split view, with empty rows
 omitted and T1–T4 documentation annotations. Check it against
 `crates/freja-ui/src/tui/render.rs` and the current key handling when updating it;
-confirm with a local paused `/lab` request, focus Flows with `1`, select the row
+confirm with a local paused `/lab/get` request, focus Flows with `1`, select the row
 and check Request/Response titles. Width and data affect wrapping and hints.
 Do not turn documentation annotations into alleged UI labels or use a terminal
 recording containing real traffic. Full browser-plus-TUI observation remains a
@@ -186,7 +188,7 @@ separate manual check.
 The nested `fuzz` workspace wires production parsers and state machines into
 five targets, plus the development origin's bounded application form decoder:
 
-```sh
+```sh wrap
 cargo check --manifest-path fuzz/Cargo.toml --bins
 ```
 
@@ -212,7 +214,7 @@ time-bounded `cargo-fuzz` campaigns with retained corpora.
 
 The Astro site lives in `docs/` and has matching English/Japanese content.
 
-```sh
+```sh wrap
 cd docs
 pnpm install --frozen-lockfile
 pnpm check
@@ -228,19 +230,21 @@ Observe, disables interactive hooks, and retains eight rows. Start the bundled
 origin in one terminal, then build Freja and run a disposable copy of the
 configuration in another:
 
-```sh
+```sh wrap
 cargo run --manifest-path examples/http-test-server/Cargo.toml
 ```
 
-```sh
+```sh wrap
 cargo build -p freja
-cp examples/config/tui/freja.rules.toml /tmp/freja-rules.toml
-./target/debug/freja run --config /tmp/freja-rules.toml
+rules_dir=$(mktemp -d) &&
+  cp examples/config/tui/freja.rules.toml "$rules_dir/freja.toml" &&
+  printf '%s\n' "$rules_dir/freja.toml" &&
+  ./target/debug/freja run --config "$rules_dir/freja.toml"
 ```
 
 From a third terminal, send these harmless requests through the proxy:
 
-```sh
+```sh wrap
 curl --noproxy "" -x http://127.0.0.1:8080 http://127.0.0.1:3001/get
 curl --noproxy "" -x http://127.0.0.1:8080 http://127.0.0.1:3001/get
 curl --noproxy "" -x http://127.0.0.1:8080 http://127.0.0.1:3001/healthz

@@ -1,23 +1,50 @@
 ---
-title: Audit and offline replay
-description: Retain redacted audit evidence, sign checkpoints, and evaluate it with a candidate policy.
+title: Re-evaluate a recorded request
+description: Check how a different policy would judge your first GET without sending it again.
 publishedAt: 2026-08-31
-updatedAt: 2026-08-31
+updatedAt: 2026-12-20
 tags:
   - audit
   - replay
   - integrity
 sidebar:
-  order: 7
+  order: 5
 ---
 
-Operational diagnostics use `tracing`; security events go to a separate typed
-JSONL stream. The publisher is bounded and follows the configured failure
-policy.
+**Repeat** in the TUI makes another network request. **`freja replay`** reads a saved audit file and evaluates the available inputs offline. The test server can be stopped.
+
+## Replay with a candidate policy
+
+1. After [the first GET](/guides/getting-started/), open `2` in Freja. Look for `audit segment created path=...` in **Operational logs**. Note the filename, then exit with `Q` to finish the segment.
+2. From the repository root, substitute that filename below. Select one complete file from this run. Keep the original intact. `RUST_LOG=off` suppresses operational output so the result lines are JSON.
+
+```sh wrap
+RUST_LOG=off cargo run -p freja -- replay \
+  --audit ./freja-1797711967118-12-00.jsonl \
+  --config examples/config/tui/freja.rules.toml
+```
+
+3. **Check that the command exited successfully.** Freja checks each record’s sequence, previous link, hash and any checkpoint before processing it. Later records or a missing required checkpoint can still cause failure. Discard all partial output on error.
+4. Find the line for the original `transaction_id` with `decision.trace.evaluated_stage` equal to `http-request`. Here are selected fields from that trace.
+
+```json wrap
+{
+  "evaluated_stage": "http-request",
+  "matched_rule": "lab-compound",
+  "final_action": "http-reject",
+  "policy_generation": 101
+}
+```
+
+Generation 101 matched the GET, port and path in [the example ACL](/guides/policy-and-inspection/). This is the candidate’s policy decision. The original server response is still 200. Other lines for the same ID evaluate earlier or later stages. `source_sequence` points back to the input record.
+
+Replay accepts schema versions 1 and 2. It can use saved destination, HTTP and finding facts, plus any captured prefixes. Redacted values and omitted body bytes cannot be recovered. Lines over 16 MiB and prefixes beyond the candidate’s `limits.body_prefix_bytes` are rejected.
 
 ## Choose an audit path
 
-```toml
+The default `path = "."` creates a file per start in the working directory. For a service, create a protected directory writable by its account and adapt the existing section.
+
+```toml wrap
 [audit]
 path = "/var/lib/freja"
 channel_capacity = 1024
@@ -26,85 +53,35 @@ redact_query_parameters = ["access_token", "api_key", "password", "secret", "tok
 checkpoint_interval = 1000
 ```
 
-If `path` is an existing directory, each start creates a unique
-`freja-<unix-ms>-<pid>-<collision>.jsonl` segment. If it names a file, that file
-must not already exist; Freja never silently overwrites an audit segment. On
-Unix, new segments are created with owner-only `0600` permissions. Protect the
-containing directory as well.
+An existing directory receives `freja-<unix-ms>-<pid>-<counter>.jsonl`. An exact filename must be unused. On Unix each file starts with mode `0600`.
 
-`fail-closed` waits for bounded capacity and treats a closed consumer as an
-enforcement failure. `fail-open` does not wait but reports rejection and
-increments `audit_rejected_events`. Use fail-open only when traffic continuity
-has explicitly higher priority than audit completeness. Records are flushed
-from the process buffer after each event; a writer error stops the CLI instead
-of leaving a degraded proxy running.
+- `fail-closed` waits for queue capacity and reports loss of the consumer as a failure.
+- `fail-open` can continue without a record when publication fails. Check `audit_rejected_events` for gaps.
+- The CLI flushes its process buffer after every event and stops on writer failure under either policy.
 
 ## Capture policy
 
-Metadata-only capture is the default:
+Keep `mode = "metadata-only"` unless you need to run detectors on stored bytes. Freja redacts Authorization, Proxy-Authorization, Cookie, Set-Cookie, configured query parameters and sensitive replay headers before hashing. Live TUI content has separate rules.
 
-```toml
-[capture]
-mode = "metadata-only"
-```
+:::caution[Prefix capture stores readable payloads]
+Hex encoding preserves secrets in the original bytes. Limit access and retention. `max_bytes` must be positive and no larger than `limits.body_prefix_bytes`.
+:::
 
-Explicit prefix capture persists sensitive plaintext as hexadecimal:
-
-```toml
+```toml wrap
 [capture]
 mode = "prefix"
 max_bytes = 4096
 ```
 
-`max_bytes` must not exceed `limits.body_prefix_bytes`. Authorization,
-Proxy-Authorization, Cookie, Set-Cookie, configured query parameters, and
-secret headers in replay facts are redacted before records are hashed.
-
 ## Sign periodic checkpoints
 
-Create and protect a 32-byte Ed25519 seed:
+For a signed deployment, provision a new 32-byte Ed25519 seed as 64 hex characters in a file readable only by the Freja account. On Unix use `0600` and protect its directory. Keep an independently trusted copy of the public key. Set these keys once under `[audit]`.
 
-```sh
-install -d -m 0700 /etc/freja
-openssl rand -hex 32 > /etc/freja/audit-ed25519-seed.hex
-chmod 0600 /etc/freja/audit-ed25519-seed.hex
-```
-
-```toml
-[audit]
-path = "/var/lib/freja"
+```toml wrap
 checkpoint_signing_key = "/etc/freja/audit-ed25519-seed.hex"
 checkpoint_interval = 1000
 ```
 
-Each checkpoint signs the immediately preceding sequence and record hash. Store
-the public verification key in a separately controlled location; it appears in
-checkpoint events but must be pinned independently to establish authenticity.
+Each checkpoint signs the immediately preceding sequence and hash. Pass `--checkpoint-public-key` with the trusted 64-character public key to replay. At least one matching checkpoint must exist, so a short file may fail this check.
 
-## Replay with a candidate policy
-
-```sh
-freja replay \
-  --audit /var/lib/freja/freja-....jsonl \
-  --config ./candidate.toml \
-  --checkpoint-public-key '<64 hexadecimal characters>'
-```
-
-Replay first verifies sequence continuity, previous-hash links, record hashes,
-checkpoint signatures, and each checkpoint's chain position. It accepts audit
-schema versions 1 and 2 and rejects unsupported versions explicitly. A pinned key
-also requires at least one checkpoint from that key. Only after integrity
-succeeds does Freja evaluate persisted requested/resolved/HTTP/finding facts
-and rebuild direction-specific scanners for captured prefixes. Replay rejects
-a JSONL line larger than 16 MiB and captured bytes larger than the candidate
-`limits.body_prefix_bytes` before detector evaluation. New segments use version
-2 for the repeat provenance event.
-
-Without `--checkpoint-public-key`, embedded signatures prove only internal
-self-consistency: an attacker able to replace the whole segment could also
-replace the embedded public key. Hash chains and in-segment checkpoints also
-cannot prove that an unseen tail was deleted. Export segments or checkpoints to
-separately controlled storage when truncation resistance matters.
-
-See the [audit schema reference](/reference/audit-schema/) for fields and event
-types.
+Without a trusted external key, an embedded signature establishes internal consistency only. An unseen missing tail cannot be detected from the remaining chain alone. Retain checkpoints or segments independently. See [record fields and events](/reference/audit-schema/).

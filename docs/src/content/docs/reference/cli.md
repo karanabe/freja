@@ -1,8 +1,8 @@
 ---
 title: CLI reference
-description: Freja commands, options, exit behavior, logs, and Unix signals.
+description: Choose a command, check its inputs and interpret logs, exit codes and Unix signals.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-12-20
 tags:
   - cli
   - reference
@@ -10,104 +10,56 @@ sidebar:
   order: 1
 ---
 
-The binary is named `freja`. Every command returns zero on success and a
-non-zero exit status after printing a contextual error chain on failure.
-
-```text
-freja [COMMAND]
-
-Commands:
-  check-config  Parse, validate, and compile a configuration without opening listeners
-  run           Run proxy listeners from a file or the built-in defaults
-  replay        Verify and evaluate recorded facts/captured prefixes with a candidate configuration
-  help          Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version
+```text wrap
+freja
+freja check-config [-c PATH]
+freja run [-c PATH]
+freja replay -a JSONL -c PATH [--checkpoint-public-key HEX]
 ```
 
-Running `freja` without a command is equivalent to `freja run` without
-`--config`: it starts the built-in local interactive proxy.
+Use `freja --help` (`-h`), `freja help run` or `freja --version` (`-V`). From a checkout replace `freja` with `cargo run -p freja --`. Brackets mark optional arguments. Replace uppercase placeholders with your own values.
 
-The coordinated release reports its workspace version directly:
+| Command | Opens listeners | Reads |
+| --- | --- | --- |
+| `freja` or `freja run` | Yes | Built-in settings |
+| `check-config` | No | Built-in settings or `--config` |
+| `run -c PATH` | Yes | The specified file |
+| `replay` | No | One audit segment and a candidate configuration |
 
-```text
-$ freja --version
-freja 0.3.0
-```
+Every command returns zero on success. On failure the CLI prints the error and its causes and exits nonzero.
 
 ## `check-config`
 
-```sh
-freja check-config [--config <PATH>]
+```sh wrap
+freja check-config -c examples/config/tui/freja.interactive.toml
 ```
 
-Short option: `-c`. Without a path, this validates the built-in configuration
-used by config-free `run`. With a path, this follows the complete
-`RawConfig -> ValidatedConfig -> CompiledConfig` path. It checks TOML keys,
-endpoints, unsafe mode combinations, resource bounds, listener exposure,
-credentials, required TLS configuration fields, ACL structure, and detector
-definitions without binding a socket, opening the audit sink, or reading CA
-material. `run` performs filesystem and certificate validation for configured
-TLS interception.
+```text wrap
+configuration valid: 1 listener(s), policy generation 4
+```
 
-Successful output reports listener count and policy generation.
+`-c` / `--config` selects a complete TOML file. Omitting it always chooses the built-in settings, even with `freja.toml` in the working directory.
+
+Validation covers keys, endpoints, modes, limits, exposure, authentication fields, TLS settings, ACLs and detectors. Only `run` can confirm ports are free, the audit destination works and CA files can be read and used.
 
 ## `run`
 
-```sh
-freja run [--config <PATH>]
-```
-
-The command itself may also be omitted when using built-in defaults. Short
-option: `-c`. Without `--config`, Freja builds a configuration with one
-HTTP forward listener on `127.0.0.1:8080`, TUI + observe + interactive runtime,
-a CONNECT policy containing port 443, tunnel TLS handling, metadata-only audit
-capture, and the normal protected destination classes. Observe mode records
-ACL, destination-guard, inspection, and CONNECT-port deny or detour decisions
-without executing them; interactive operator rejection remains effective.
-Supplying a path replaces that complete configuration. Freja compiles the
-selected source, creates bounded audit/UI publishers, initializes optional TLS
-interception and TUI state, binds every listener, and waits for shutdown or an
-early listener or audit-writer failure.
-
-Set `RUST_LOG` to control operational diagnostics:
-
-```sh
+```sh wrap
 RUST_LOG=freja=debug,freja_proxy=trace freja run -c freja.toml
 ```
 
-Security records are not controlled by `RUST_LOG`; they use the configured
-audit JSONL sink. In TUI mode, operational lines appear in the bounded
-`Operational logs` panel instead of being written directly to the raw terminal.
+The built-in HTTP listener uses `127.0.0.1:8080` with TUI, Observe, Interactive, CONNECT port 443, TLS tunneling and metadata-only audit capture. Observe records denials and detours without executing them, including destination and port denials. Manual rejection still works.
+
+`RUST_LOG` controls diagnostics. In the TUI look under **2 → Operational logs**. Security events go to the configured JSONL file independently. An early listener or audit-writer failure stops the process.
 
 ## `replay`
 
-```sh
-freja replay \
-  --audit <JSONL-PATH> \
-  --config <CANDIDATE-CONFIG> \
-  [--checkpoint-public-key <64-HEX-CHARACTERS>]
-```
+- `-a` / `--audit` requires one complete JSONL segment (schema 1 or 2).
+- `-c` / `--config` requires the candidate TOML file.
+- `--checkpoint-public-key` accepts a trusted 32-byte Ed25519 public key as 64 hex characters. All checkpoints must verify with that key and at least one must be present.
 
-Short options: `-a` for audit and `-c` for config. Replay validates the complete
-segment before emitting candidate decisions as JSON lines to standard output.
-The optional key is a 32-byte Ed25519 public key encoded as hexadecimal. When
-specified, a matching valid checkpoint is mandatory. Unsupported audit schema
-versions are rejected explicitly; this release accepts versions 1 and 2.
-
-Replay does not open listeners or modify the source audit segment.
+Decisions go to standard output as records are verified. Set `RUST_LOG=off` for JSON lines alone. **Use results only after a zero exit.** Later errors invalidate any partial output. Replay leaves the input untouched. [Read a sample result](/guides/audit-and-replay/).
 
 ## Signals
 
-| Signal | Effect |
-| --- | --- |
-| SIGINT | Graceful shutdown |
-| SIGTERM | Graceful shutdown |
-| SIGHUP | Reload the compatible file-backed policy snapshot; warn and ignore when built-in defaults are active |
-
-Signals are Unix behavior. A rejected SIGHUP candidate leaves the active
-snapshot unchanged and writes an operational warning. Changes that require new
-listeners, sinks, authentication, limits, TLS, capture, or UI/hook resources
-require a restart.
+On Unix, SIGINT and SIGTERM request graceful shutdown. SIGHUP reloads [compatible settings](/reference/configuration/#hot-reload-compatibility) from the selected file. With built-in settings Freja logs a warning and ignores SIGHUP. A rejected candidate leaves the previous settings active.

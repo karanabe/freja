@@ -1,24 +1,24 @@
 ---
 title: Freja ドキュメント
-description: ローカルファーストで説明可能な検査プロキシの設定、運用、保護、拡張方法です。
+description: 手元の通信を一時停止し、判断の根拠を読み、転送や再送を試せる Freja の使い方。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-12-20
 tags:
   - 概要
   - プロキシ
 template: splash
 hero:
-  title: プロキシが何を、<wbr>なぜ決めたかを<span>見える形に。</span>
-  tagline: Frejaは、決定的なポリシートレース、上限付き検査、型付きHook、プライバシーを意識した監査を備えるローカルファーストのL4/L7検査プロキシです。
+  title: リクエストを止めて、<wbr><span>中身を見る。</span>
+  tagline: Freja は手元で動く HTTP・TCP プロキシです。端末でリクエストを選び、サーバーへ届く前に内容を確認できます。
   actions:
-    - text: はじめる
+    - text: 最初の GET を送る
       link: /ja/guides/getting-started/
       icon: right-arrow
-    - text: ユースケースを試す
+    - text: ブラウザーで試す
       link: /ja/use-cases/
       icon: right-arrow
       variant: secondary
-    - text: アーキテクチャを理解する
+    - text: 設計を読む
       link: /ja/developer/architecture/
       icon: open-book
       variant: minimal
@@ -28,39 +28,38 @@ import SectionLink from '../../../components/SectionLink.astro';
 
 <section class="landing-intro not-content" aria-labelledby="landing-intro-title">
   <div>
-    <p class="landing-eyebrow">interactiveなデフォルト</p>
-    <h2 id="landing-intro-title">判断経路を隠さず、<span>ローカル通信を検査する。</span></h2>
+    <p class="landing-eyebrow">起動直後の動作</p>
+    <h2 id="landing-intro-title">curl が待っていたら、<span>端末で選ぶ。</span></h2>
   </div>
-  <p>localではTUI、observe-onlyのpolicy評価、上限付きinteractive HTTP decisionから始めます。標準headless profileはHookを無効にし、enforcementを有効にします。TLS interception、外部公開、payload captureは引き続き明示opt-inです。</p>
+  <p>引数なしで起動すると、127.0.0.1:8080 で HTTP リクエストを待ち受けます。送信後に c で転送、r で拒否します。ポリシーによる拒否は初期設定では記録だけです。HTTPS は暗号化したまま中継します。</p>
 </section>
 
-<nav class="landing-links not-content" aria-label="Frejaの設計原則">
-  <SectionLink icon="trace" number="01" title="すべての動作を説明する" href="/ja/guides/policy-and-inspection/">
-    ポリシー世代、一致ルール、観測した事実、最終動作を各Decisionに記録します。
+<nav class="landing-links not-content" aria-label="目的から選ぶ">
+  <SectionLink icon="trace" number="01" title="200 が返った理由を読む" href="/ja/guides/tui-and-hooks/">
+    拒否と判定された GET が届いた理由を、画面上のルールと動作モードから確かめます。
   </SectionLink>
-  <SectionLink icon="limits" number="02" title="すべての資源に上限を設ける" href="/ja/reference/configuration/#limits">
-    接続、body prefix、channel、timeout、pause flow、証明書cacheに明示的な上限があります。
+  <SectionLink icon="limits" number="02" title="本文を変えて再送する" href="/ja/guides/edit-and-repeat/">
+    コピーの値を 1 つ変えて送信し、サーバーに届いた 2 件の本文を比べます。
   </SectionLink>
-  <SectionLink icon="audit" number="03" title="証跡をローカルに保つ" href="/ja/guides/audit-and-replay/">
-    監査レコードをredact・hash chain化し、必要なら署名して、新しいポリシーでreplayできます。
+  <SectionLink icon="audit" number="03" title="記録でルールを試す" href="/ja/guides/audit-and-replay/">
+    新たに通信を送らずに、保存した監査記録を別の設定で再評価します。
   </SectionLink>
 </nav>
 
 <section class="landing-setup" aria-labelledby="landing-workflow-title">
   <div class="not-content">
-    <p class="landing-eyebrow">最初のローカルリクエスト</p>
-    <h2 id="landing-workflow-title">検証して、<span>起動して、</span><span>観測する。</span></h2>
-    <p>組み込み設定を検証し、引数なしでFrejaを起動して、loopback proxy経由でHTTPリクエストを1件送ります。</p>
-    <a href="/ja/guides/getting-started/">クイックスタートを実行する <span aria-hidden="true">→</span></a>
+    <p class="landing-eyebrow">ソースから起動</p>
+    <h2 id="landing-workflow-title">設定ファイルなしで<span>始める。</span></h2>
+    <p>Rust 1.98 以降と Cargo を用意します。リポジトリのルートで組み込み設定を確認し、端末画面を開けます。</p>
+    <a href="/ja/guides/getting-started/">テストサーバーと curl の手順を見る <span aria-hidden="true">→</span></a>
   </div>
 
-  <div role="region" aria-label="Frejaのクイックスタート">
+  <div role="region" aria-label="Freja の起動例">
     ```sh frame="terminal" wrap
-    $ cargo build --release -p freja
-    $ ./target/release/freja check-config
+    $ cargo run -p freja -- check-config
     configuration valid: 1 listener(s), policy generation 1
 
-    $ ./target/release/freja
+    $ cargo run -p freja
     ```
   </div>
 </section>

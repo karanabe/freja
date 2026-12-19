@@ -1,8 +1,8 @@
 ---
 title: 設定リファレンス
-description: runtime、safety、limit、listener、policy、inspection、TLS、audit、captureの完全なTOMLリファレンスです。
+description: 目的に合う TOML の例、待ち受けの種類、各項目の初期値、上限、再起動の要否を調べます。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-03
+updatedAt: 2026-12-20
 tags:
   - 設定
   - リファレンス
@@ -11,52 +11,94 @@ sidebar:
   order: 2
 ---
 
-Frejaは1つのTOML fileを読みます。未知のtop-level/strict section fieldは拒否します。省略sectionには文書化したdefaultを使いますが、fileにはlistenerが最低1件必要です。commandなしの`freja`（または`--config`なしの`freja run`）はCLI composition rootでloopback限定HTTP listenerを追加し、同じcompilerを通します。fileは次のcommandで検証します。
-
-```sh
-freja check-config --config freja.toml
-```
+引数なしの `freja` はループバックで HTTP を待ち受けます。`-c` で指定した TOML は設定全体を置き換えます。`[[listeners]]` が少なくとも 1 件必要です。省略したセクションには初期値が使われます。最上位や厳密に検証するセクションに未知のキーがあるとエラーになります。
 
 ## サンプル設定
 
-repositoryにはlocal test向けのstandalone profileが4つあります。
+`examples/config/` 配下のファイルを 1 つ選びます。5 件とも HTTP に 8080 を使うので同時には起動しません。テストサーバー用にループバック宛ての接続を許可しています。運用上不要ならこの例外を削除します。
 
-| path | runtimeの組み合わせ |
-| --- | --- |
-| `examples/config/headless/freja.toml` | headless、enforce、Hook無効、streaming inspection |
-| `examples/config/headless/freja.enforce.toml` | headless、enforce、preflight deny marker |
-| `examples/config/tui/freja.toml` | multi-listener TUI、enforce、interactive request decision |
-| `examples/config/tui/freja.interactive.toml` | 小さい上限を持つHTTP専用interactive profile |
+| ファイル | 用途 | 適用 | 操作待ち |
+| --- | --- | --- | --- |
+| `tui/freja.interactive.toml` | [ブラウザー実習](/ja/use-cases/browser-form-lab/)、HTTP 専用 | Enforce | あり |
+| `tui/freja.rules.toml` | [ACL を確認](/ja/guides/policy-and-inspection/)、8 行保持 | Observe | なし |
+| `tui/freja.toml` | HTTP + SOCKS5 + TCP | Enforce | HTTP のみ |
+| `headless/freja.enforce.toml` | POST 本文の `freja-deny` を遮断 | Enforce | なし |
+| `headless/freja.toml` | HTTP + SOCKS5 + TCP | Enforce | なし |
 
-どちらのCLI commandにもpathを直接渡せます。
-
-```sh
-cargo run -p freja -- check-config --config examples/config/tui/freja.toml
-cargo run -p freja -- run --config examples/config/tui/freja.toml
+```sh wrap
+cargo run -p freja -- check-config -c examples/config/tui/freja.toml
+cargo run -p freja -- run -c examples/config/tui/freja.toml
 ```
 
-各profileは同じloopback portを使うため、1つずつ起動してください。同梱HTTP test originへ接続するためloopback destinationを許可しているので、配置用に変更する前に、この弱いdestination guardを見直してください。profile別の確認方法は`examples/config/README.md`にあります。
+以降のコードはセクションごとの記入例です。同じテーブルに複数の例がある場合は 1 つ選びます。繰り返し書けるのは `[[listeners]]` のようなテーブルの配列です。
 
 ## Runtime
 
-```toml
+```toml wrap
 [runtime]
 ui = "tui"
 enforcement = "observe"
 hooks = "interactive"
 ```
 
-| key | value | default | 説明 |
-| --- | --- | --- | --- |
-| `ui` | `headless`, `tui` | `tui` | 表示だけを選択 |
-| `enforcement` | `observe`, `enforce` | `observe` | deny decisionを実行するか |
-| `hooks` | `disabled`, `automatic`, `interactive` | `interactive` | interactiveにはTUIが必要 |
+| 項目 | 初期値 | 選択肢と意味 |
+| --- | --- | --- |
+| `ui` | `tui` | 端末画面を開く。`headless` なら画面なし |
+| `enforcement` | `observe` | 拒否や転送先変更を記録。`enforce` は実行もする |
+| `hooks` | `interactive` | TUI で確認。`automatic` は登録済みフックを実行。`disabled` は無効化 |
 
-`[runtime]`を省略すると、このlocal interactive profileを選択します。各選択は引き続き独立です。TUI自体がenforcementを暗黙に有効化するわけではありません。observe modeはtrafficを継続しながらdeny/detour decisionを記録し、captureとauditも無効にしません。interactive Hookはdecision responderがTUIにあるためTUIが必須で、observe modeでもoperatorによるrejectは有効です。標準headless profileは`headless`、`enforce`、`disabled`を明示します。policy actionを実行する必要がある場合は`enforce`を選択してください。
+`interactive` には `ui = "tui"` が必要です。Observe でも手動の拒否は有効です。画面なしでポリシーを適用するには、上から順に `headless`、`enforce`、`disabled` を指定します。
+
+## Listeners
+
+`bind` は `127.0.0.1:8080` や `[::1]:8080` のように IP アドレスとポートで指定します。認証テーブルは直前の待ち受け設定に属します。認証情報の仮の値は[ユーザー名とパスワードから計算したハッシュ](/ja/guides/http-and-connect/#認証付きでのみ外部公開する)に置き換えます。
+
+### HTTP forward proxy
+
+```toml wrap
+[[listeners]]
+kind = "http-forward"
+bind = "127.0.0.1:8080"
+connect_ports = [443]
+```
+
+`connect_ports` の初期値は `[443]` で、空にはできません。ループバック以外では認証が必須です。`realm` の初期値は `Freja` です。引用符とバックスラッシュを含まない空でない表示可能な ASCII 文字列を使います。
+
+```toml wrap
+[listeners.authentication]
+realm = "Freja"
+credential_sha256 = "<64 hex characters>"
+```
+
+### Static TCP
+
+```toml wrap
+[[listeners]]
+kind = "tcp-static"
+bind = "127.0.0.1:9000"
+upstream = "db.example.internal:5432"
+```
+
+待ち受けはループバック専用です。転送先には ASCII の DNS 名か IP アドレスと 0 以外のポートを指定します。
+
+### SOCKS5
+
+```toml wrap
+[[listeners]]
+kind = "socks5"
+bind = "127.0.0.1:1080"
+```
+
+ループバック以外では次の認証設定が必須です。ループバックでも使えます。
+
+```toml wrap
+[listeners.authentication]
+credential_sha256 = "<SHA-256 of exact username:password>"
+```
 
 ## Safety
 
-```toml
+```toml wrap
 [safety]
 allow_non_loopback = false
 private_destinations = "protect"
@@ -65,85 +107,82 @@ loopback_destinations = "protect"
 metadata_destinations = "protect"
 ```
 
-各destination controlは`protect`または`allow`です。unspecified/multicast IPは常にdeny decisionを生成します。observe modeはdestination guardのdenyを記録するだけで実行せず、enforce modeはblockします。`allow_non_loopback`はvalidationの継続を許可するだけで、remote HTTP/SOCKS5には認証が必要で、remote static TCPは常にunsupportedです。
+`allow_non_loopback` で認証付きの HTTP と SOCKS5 の外部公開を許可できます。固定 TCP は常にローカル専用です。
 
-既知metadata addressには`169.254.169.254`、`100.100.100.200`、`fd00:ec2::254`があります。guardはDNS後に全addressへ適用します。
+接続先の区分ごとに `protect` または `allow` を選べます。名前解決で得た全アドレスが検査対象です。既知のメタデータサービスには `169.254.169.254`、`100.100.100.200`、`fd00:ec2::254` があります。未指定アドレスとマルチキャストは常に拒否の判定です。遮断には Enforce が必要です。
 
 ## Limits
 
-すべて非zeroでなければなりません。
+`[limits]` にはすべて正の値を指定します。時間はミリ秒、サイズはバイト単位です。
 
-| key | default | 意味 |
+| 項目 | 初期値 | 制限するもの |
 | --- | ---: | --- |
-| `connections` | `1024` | listenerごとのconcurrent flow |
-| `header_bytes` | `65536` | accepted HTTP header byte上限 |
-| `body_prefix_bytes` | `65536` | bounded inspectionで利用できるbody prefix上限 |
-| `connect_timeout_ms` | `10000` | 適用箇所のDNS解決/upstream接続/protocol handshake budget |
-| `read_timeout_ms` | `30000` | HTTP request headerおよびbody frameのread budget |
-| `idle_timeout_ms` | `60000` | relay read/write無通信budget |
-| `paused_flows` | `16` | 同時にpauseできるinteractive flow |
-| `interception_timeout_ms` | `30000` | Hook/manual/TLS interception待機budget |
-| `ui_event_capacity` | `1024` | best-effort UI event queue capacity |
-| `ui_content_bytes` | `65536` | TUI traffic片側または最新repeat responseに保持するpayload byte |
-| `ui_retained_rows` | `128` | TUIが保持するtraffic rowとHTTP/1.1 repeat workspace |
+| `connections` | 1024 | 待ち受けごとの同時接続数 |
+| `header_bytes` | 65536 | HTTP ヘッダーの長さ |
+| `body_prefix_bytes` | 65536 | 検査する先頭部分。対話操作ではリクエスト本文全体 |
+| `connect_timeout_ms` | 10000 | 名前解決、上流への接続、該当するハンドシェイク |
+| `read_timeout_ms` | 30000 | HTTP リクエストヘッダーや本文フレームの読み取り |
+| `idle_timeout_ms` | 60000 | 中継中の無通信時間 |
+| `paused_flows` | 16 | 同時に操作を待てる件数 |
+| `interception_timeout_ms` | 30000 | フックや手動操作の待ち時間 |
+| `ui_event_capacity` | 1024 | 画面更新の待ち行列の容量 |
+| `ui_content_bytes` | 65536 | 片方向あたりの表示内容、または最新の再送結果 |
+| `ui_retained_rows` | 128 | 通信の行数と再送用の下書き数 |
 
-```toml
-[limits]
-connections = 1024
-header_bytes = 65536
-body_prefix_bytes = 65536
-connect_timeout_ms = 10000
-read_timeout_ms = 30000
-idle_timeout_ms = 60000
-paused_flows = 16
-interception_timeout_ms = 30000
-ui_event_capacity = 1024
-ui_content_bytes = 65536
-ui_retained_rows = 128
+- `ui_retained_rows ≥ paused_flows`
+- `ui_content_bytes ≥ body_prefix_bytes` （対話モード）
+- `header_bytes + ui_content_bytes` が `usize` に収まること。
+
+`ui_retained_rows` は再送要求と結果の待ち行列にも適用します。下書きが上限に達したら送信中でないものを削除します。画面への保持と監査への保存は独立しています。
+
+## Policy
+
+```toml wrap
+[policy]
+generation = 1
+default_action = "allow"
 ```
 
-pause中requestがrow evictionで操作不能にならないよう、`ui_retained_rows`は`paused_flows`以上でなければなりません。interactive modeでは`ui_content_bytes`を`body_prefix_bytes`以上にします。`header_bytes + ui_content_bytes`は`usize`に収まる必要があり、不正な組み合わせはlistener起動前に失敗します。これらTUI retention limitはpayload audit captureを有効にしません。
+世代は正の値、既定の動作は `allow` または `deny` です。[TCP の転送先変更](/ja/guides/tcp-and-socks5/#tcp-detour)は `tcp` を明示し、名前解決前の情報だけを使うルールに限ります。
 
-`ui_retained_rows`は独立したrepeat request/result channelも制限します。workspace上限に達した場合、operatorが実行中でないworkspaceを削除する必要があり、draftを暗黙にevictしません。
+<a id="acl-rule"></a>
 
-## Audit
+### ACL の条件
 
-```toml
-[audit]
-path = "."
-channel_capacity = 1024
-failure_policy = "fail-closed"
-redact_query_parameters = ["access_token", "api_key", "password", "secret", "token"]
-checkpoint_interval = 1000
-# checkpoint_signing_key = "/etc/freja/audit-ed25519-seed.hex"
+```toml wrap
+[[policy.rules]]
+id = "deny-admin"
+matcher = { kind = "all", value = [
+  { kind = "destination-host", value = { kind = "suffix", value = "example.com" } },
+  { kind = "http-method", value = ["POST", "DELETE"] },
+  { kind = "http-path-prefix", value = "/admin" },
+] }
+action = "deny"
 ```
 
-`failure_policy`は`fail-open`または`fail-closed`です。`channel_capacity`はpositive値です。signing keyを設定する場合、`checkpoint_interval`もpositive値でなければなりません。key fileは32-byte seedを16進64文字で格納し、Unixではgroup/otherからaccessできないpermissionにします。
+ID は重複させず、条件を `{ kind = "...", value = ... }` の形で書きます。宣言順で最初に一致したルールが採用されます。
 
-`path`が既存directoryならunique segmentを作り、これがdefaultです。したがって`.`では以前のaudit dataを上書きせずlocal起動を繰り返せます。file pathはexclusive createし、上書きしません。Unixでは新規segmentをowner-onlyの`0600`で作成します。containing directoryもoperatorが保護してください。
+| `kind` | `value` |
+| --- | --- |
+| `all` | 空でない配列の全条件に一致 |
+| `any` | 空でない配列のいずれかに一致。理由は最初に一致した条件 |
+| `not` | 内側の条件 1 つを否定 |
+| `source-ip` | IPv4 / IPv6 CIDR |
+| `destination-ip` | IPv4 / IPv6 CIDR （名前解決後） |
+| `destination-host` | `{ kind = "exact", value = "example.com" }` または `suffix` を使用 |
+| `destination-port` | `{ start = 1, end = 65535 }` （両端を含む） |
+| `protocol` | `http` または `tcp` |
+| `http-method` | メソッド名の配列。大文字小文字を区別しない |
+| `http-path-prefix` | パスの先頭に一致する文字列 |
+| `http-header` | `{ name = "x-name", value_contains = "abc" }` |
 
-## Capture
-
-```toml
-[capture]
-mode = "metadata-only"
-```
-
-plaintext prefixを16進で保存する場合だけ明示します。
-
-```toml
-[capture]
-mode = "prefix"
-max_bytes = 4096
-```
-
-`max_bytes`はpositiveで、`limits.body_prefix_bytes`以下が必要です。
+HTTP 固有の条件には HTTP の情報が必要です。ヘッダー名は大文字小文字を区別しません。任意の `value_contains` はバイト列の部分一致です。
 
 ## Inspection
 
-```toml
+```toml wrap
 [inspection]
-mode = "streaming" # または "preflight"
+mode = "streaming"
 
 [[inspection.patterns]]
 detector_id = "marker"
@@ -156,31 +195,26 @@ action = "deny"
 tags = ["signature"]
 ```
 
-| key | 必須 | default / value |
-| --- | --- | --- |
-| `detector_id` | 必須 | uniqueで非emptyなidentifier |
-| `rule_id` | 必須 | 非emptyなdecision-trace identifier |
-| `pattern_hex` | 必須 | 非emptyで有効な16進byte。`limits.body_prefix_bytes` 以下であること |
-| `severity` | 任意 | `high`。ほかに`informational`、`low`、`medium`、`critical` |
-| `confidence` | 任意 | `confirmed`。ほかに`heuristic`、`probable` |
-| `directions` | 任意 | 4つのbody/stream direction全部 |
-| `action` | 任意 | `deny`。`allow`も有効、detourは無効 |
-| `tags` | 任意 | empty string list |
+`streaming`（初期値）または `preflight` を指定します。[遮断のタイミングの違い](/ja/guides/policy-and-inspection/#streamingとpreflight)も参照してください。
 
-directionは`client-to-upstream`、`upstream-to-client`、`http-request-body`、`http-response-body`です。detector IDはuniqueでなければなりません。
+| 項目 | 必須項目または初期値 |
+| --- | --- |
+| `detector_id` | 必須。空文字列と重複は不可 |
+| `rule_id` | 必須。空でない判定用の識別子 |
+| `pattern_hex` | 必須。16 進数で 1 バイト以上、`limits.body_prefix_bytes` 以下 |
+| `severity` | `high` が初期値。ほかに `informational`, `low`, `medium`, `critical` |
+| `confidence` | `confirmed` が初期値。ほかに `heuristic`, `probable` |
+| `directions` | 下記の全 4 方向 |
+| `action` | `deny` が初期値。`allow` も可 |
+| `tags` | `[]` |
+
+方向の指定 — `client-to-upstream`, `upstream-to-client`, `http-request-body`, `http-response-body`.
 
 ## TLS
 
-defaultはtunnel modeです。
+初期値は `handling = "tunnel"` です。[復号](/ja/guides/tls-interception/)には証明書、秘密鍵、空でないホスト名のリストが必要です。
 
-```toml
-[tls]
-handling = "tunnel"
-```
-
-interceptionにはすべてのsecurity inputが必要です。
-
-```toml
+```toml wrap
 [tls]
 handling = "intercept"
 ca_certificate = "/etc/freja/ca.pem"
@@ -192,106 +226,36 @@ intercept_hosts = [
 leaf_cache_entries = 256
 ```
 
-`leaf_cache_entries`のdefaultは256でpositive値が必要です。`intercept_hosts`は非emptyです。IP literalはhostname patternに一致しません。
+`leaf_cache_entries` の初期値は 256 で、正の値が必要です。IP アドレスの直接指定には一致しません。
 
-## Policy
+## Audit
 
-```toml
-[policy]
-generation = 1
-default_action = "allow"
+```toml wrap
+[audit]
+path = "."
+channel_capacity = 1024
+failure_policy = "fail-closed"
+redact_query_parameters = ["access_token", "api_key", "password", "secret", "token"]
+checkpoint_interval = 1000
+# checkpoint_signing_key = "/etc/freja/audit-ed25519-seed.hex"
 ```
 
-generationは非zeroです。actionは`allow`、`deny`、またはTCP detourです。
+`fail-closed` または `fail-open` を選び、キューの容量は正の値にします。既存ディレクトリを指定すると起動ごとに別のファイルを作ります（Unix では `0600`）。ファイル名を指定する場合は未使用のものにします。保存先のディレクトリも保護します。
 
-```toml
-action = { detour = { host = "sinkhole.example", port = 9000 } }
+署名する場合は間隔を正の値にし、32 バイトのシードを 16 進 64 文字で用意します。Unix ではグループとその他のユーザーに鍵の権限を与えません。[監査と再評価](/ja/guides/audit-and-replay/)を参照してください。
+
+## Capture
+
+初期値の `mode = "metadata-only"` では本文を保存しません。次の例では復元可能なバイト列を 16 進表現で保存します。`max_bytes` は 1 以上、`limits.body_prefix_bytes` 以下にします。
+
+```toml wrap
+[capture]
+mode = "prefix"
+max_bytes = 4096
 ```
 
-detourはdefault actionにはできず、protocol `tcp`を明示するrequested-stage expressionだけで有効です。
+<a id="hot-reload互換性"></a>
 
-### ACL rule
+## 再起動が必要な設定
 
-```toml
-[[policy.rules]]
-id = "deny-admin"
-matcher = { kind = "all", value = [
-  { kind = "destination-host", value = { kind = "suffix", value = "example.com" } },
-  { kind = "http-method", value = ["POST", "DELETE"] },
-  { kind = "http-path-prefix", value = "/admin" },
-] }
-action = "deny"
-```
-
-rule IDはuniqueでなければなりません。ruleは宣言順のfirst-matchです。match expressionは`{ kind = "...", value = ... }`形式です。
-
-| kind | value |
-| --- | --- |
-| `all` | 非empty array。全childが一致 |
-| `any` | 非empty array。最初に一致したchildがreasonを提供 |
-| `not` | 1つのnested expression |
-| `source-ip` | IPv4/IPv6 CIDR string |
-| `destination-ip` | IPv4/IPv6 CIDR string。DNS後に利用可能 |
-| `destination-host` | `{ kind = "exact" | "suffix", value = "hostname" }` |
-| `destination-port` | inclusiveな`{ start = 1, end = 65535 }` |
-| `protocol` | `http`または`tcp` |
-| `http-method` | method string array。case-insensitive比較 |
-| `http-path-prefix` | string prefix |
-| `http-header` | `{ name = "x-name", value_contains = "optional bytes" }` |
-
-HTTP固有leafはrequested/resolved/TCP factには一致しません。header名はcase-insensitiveで、`value_contains`はoptional byte substringです。
-
-## Listeners
-
-`[[listeners]]` tableが最低1件必要です。listen addressは`127.0.0.1:8080`や`[::1]:8080`などのsocket addressです。
-
-### HTTP forward proxy
-
-```toml
-[[listeners]]
-kind = "http-forward"
-bind = "127.0.0.1:8080"
-connect_ports = [443]
-```
-
-`connect_ports`のdefaultは`[443]`で、emptyにはできません。remote listenerには次も必要です。
-
-```toml
-[listeners.authentication]
-realm = "Freja"
-credential_sha256 = "<16進64文字>"
-```
-
-realmのdefaultは`Freja`で、quote/backslashを含まない非empty visible ASCIIです。
-
-### Static TCP
-
-```toml
-[[listeners]]
-kind = "tcp-static"
-bind = "127.0.0.1:9000"
-upstream = "db.example.internal:5432"
-```
-
-upstreamには非zero portが必要です。hostnameはASCII DNS syntaxです。listenerはloopback bindだけを許可します。
-
-### SOCKS5
-
-```toml
-[[listeners]]
-kind = "socks5"
-bind = "127.0.0.1:1080"
-```
-
-remote SOCKS5には次が必要です。
-
-```toml
-[listeners.authentication]
-credential_sha256 = "<正確なusername:passwordのSHA-256>"
-```
-
-local認証が必要ならloopback listenerにも同じdigestを設定できます。
-
-## Hot reload互換性
-
-SIGHUPで変更できるのはpolicy rule/generation、destination guard、enforcement、inspection rule/modeです。ほかはrestartが必要です。candidate全体をvalidateしてから互換性を比較し、失敗時は旧snapshotを維持します。
+Unix の SIGHUP で更新できるのはポリシーと世代、接続先の保護、適用モード、検査のルールと方式です。ほかの変更には再起動が必要です。ファイル全体を検証し、失敗したら現在の設定を維持します。[systemd での反映手順](/ja/guides/production-deployment/#policyをreloadする)も参照してください。

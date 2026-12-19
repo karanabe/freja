@@ -48,6 +48,14 @@ src/content/docs/
 └── ja/                 # Matching Japanese tree
 ```
 
+The opening guides follow one local request from the first GET through TUI
+diagnostics, editing a POST, testing policy and replaying audit data. Keep the
+terminal labels, ports and example values consistent in both languages. The
+ChronoGit commit ID and dependency versions are sample data. Only Freja and its
+bundled test server are needed for the proxy and origin. Use compact text
+diagrams for the TUI and follow the [browser capture instructions](src/content/docs/developer/testing.md#browser-lab-visuals)
+when the form changes.
+
 Every page needs a title and description. Reuse a small stable tag vocabulary,
 set `sidebar.order` for intentional navigation, and update both locales in the
 same change. Regular pages render the description below the title and show the

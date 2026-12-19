@@ -1,8 +1,8 @@
 ---
-title: よくある問題
-description: 設定拒否、proxy response、TLS failure、TUI復旧、replay errorを診断します。
+title: 通信がうまくいかないとき
+description: curl の待ち状態、画面の表示、エラー番号から、どの段階で問題が起きているかを切り分けます。
 publishedAt: 2026-08-31
-updatedAt: 2026-08-31
+updatedAt: 2026-12-20
 tags:
   - トラブルシューティング
   - エラー
@@ -10,71 +10,97 @@ sidebar:
   order: 1
 ---
 
-最初に設定compileとoperational logを確認します。
+<a id="no-traffic"></a>
 
-```sh
+## curl が待ち続ける、一覧が空のままになる
+
+[最初の GET](/ja/guides/getting-started/) では **3001 がサーバー**、**8080 が Freja** です。次の順に確認します。
+
+1. curl を使う環境からサーバーに直接接続します。
+
+```sh wrap
+curl --noproxy '*' -i http://127.0.0.1:3001/healthz
+```
+
+2. `200` と `{"status":"ok"}` が返ればサーバーは動いています。失敗したら端末 A、ポート 3001、コンテナや仮想マシンでループバックの接続先が分かれていないかを確認します。
+3. 今度は Freja を通します。
+
+```sh wrap
+curl --noproxy "" --proxy http://127.0.0.1:8080 -i \
+  'http://127.0.0.1:3001/get?commit=a02a8279fa'
+```
+
+| 症状 | 次に確認すること |
+| --- | --- |
+| 8080 への接続が拒否される | B の Diagnostics で待ち受け先を確認。同じポートを使う別の実習を終了 |
+| `HTTP paused` と出て curl が待つ | `1` で行を選び、期限内に `c` を押す。時間切れなら GET を再実行 |
+| 止まらずに応答が返る | `--noproxy ""`、設定ファイル、`runtime.hooks` を確認。ルール確認用と画面なしの設定例は操作待ちにならない |
+| 転送されたのに行が見つからない | **2 → Statistics** で表示の取りこぼしを調べ、行数の上限を確認。監査記録とサーバーのログも照合 |
+| ブラウザーでフォームが有効にならない | `/lab` に続き `/lab/app.js` も転送。[実習の復旧手順](/ja/use-cases/browser-form-lab/cleanup-and-recovery/#failure-and-re-entry)を参照 |
+
+<a id="httpが403407502504を返す"></a>
+
+## HTTP エラーが返る
+
+接続先のサーバーも同じステータスを返すことがあります。取引 ID を手がかりに、監査イベントとサーバーのログを照合します。
+
+| ステータス | 最初に確認すること |
+| --- | --- |
+| 403 | `rejected by operator` なら `r` で拒否した結果。ポリシーによる拒否は適用モード、CONNECT の許可ポート、`acl-evaluated`、`inspection-evaluated`、`action-executed` を確認 |
+| 407 | プロキシの認証情報。設定値は改行を含まない `username:password` のハッシュ |
+| 413 | 対話モードの `limits.body_prefix_bytes` とサーバー自身の上限を本文の長さと比較 |
+| 502 | 名前解決、接続先への到達性、プロトコル、TLS の信頼関係 |
+| 504 | 待ち時間を延ばす前に、どの処理が時間切れになったかを確認 |
+
+<a id="local-upstreamが拒否される"></a>
+
+## 手元のサーバーへの接続が拒否される
+
+ループバックで待ち受ける設定と、ループバックへの接続を許可する設定は独立しています。Enforce では既定の保護がローカル宛ての通信を遮断します。`protect-loopback-destination` を探してください。隔離した実習では `examples/config/tui/freja.interactive.toml` を使えます。`safety.loopback_destinations = "allow"` はループバック全体を許可するので、そのまま本番に持ち込まないでください。
+
+## 設定が拒否される
+
+実際に読み込むファイルに対して 1 行目を実行します。検証に成功し、ポートが空いてから 2 行目で起動します。
+
+```sh wrap
 freja check-config --config freja.toml
 RUST_LOG=freja=debug,freja_proxy=debug freja run --config freja.toml
 ```
 
-security decisionはtracing出力だけでなくJSONL audit streamにあります。
+| 症状 | 対処 |
+| --- | --- |
+| 待ち受け設定がない、未知のキーがある | `[[listeners]]` を 1 件以上指定。キーの綴りと所属するテーブルを確認 |
+| 外部からの接続を受け付けられない | ループバックで使うか、外部公開の許可と HTTP / SOCKS5 認証の両方を設定。固定 TCP はループバック専用 |
+| 画面なしで対話操作を指定した | TUI を選ぶか `hooks = "disabled"` に変更 |
+| 上限値が不正 | [正の値と項目間の制約](/ja/reference/configuration/#limits)を確認 |
+| 検出パターンが不正 | 空でない偶数桁の 16 進文字列を検査上限内で指定 |
 
-## 設定が拒否される
+<a id="tls-interceptionに失敗する"></a>
 
-| messageまたは症状 | 主な原因 | 解決方法 |
-| --- | --- | --- |
-| `at least one listener is required` | `[[listeners]]`がない | 対応listenerを最低1件追加 |
-| `listener ... is not loopback` | opt-inなしのremote bind | loopbackを使うか`allow_non_loopback`と必須認証を設定 |
-| remote HTTP/SOCKS requires authentication | 公開proxyにcredential digestがない | listener authentication tableを追加 |
-| remote static TCP unsupported | generic TCPにauth handshakeがない | loopbackに限定するか外部protected transportを追加 |
-| `limit ... must be non-zero` | bounded resourceがzero | positiveな運用上限を設定 |
-| interactive hooks require TUI | headless UIで`hooks = "interactive"` | `ui = "tui"`またはinteractive無効化 |
-| detector has invalid hex/empty pattern | `pattern_hex`が不正 | 非emptyで偶数長の16進byte列に修正 |
-| TLS interception requires ... | CA pathまたはallowlist不足 | 全inputを設定するかtunnelへ戻す |
+## TLS を復号できない
 
-未知TOML keyはerrorです。`[listeners.authentication]`は直前のarray listenerに属するため、table nestingを確認してください。
+[TLS の設定](/ja/guides/tls-interception/)を確認します。IP アドレスの直接指定や対象外のホスト名ではトンネルのままです。CA のパス、Unix の鍵の権限、クライアント側の信頼設定、接続先のホスト名と公開ルート証明書、ALPN（`h2` または `http/1.1`）の順に確認します。元の証明書を固定するクライアントはトンネルのまま使います。
 
-## local upstreamが拒否される
+<a id="audit-fileがすでに存在する"></a>
 
-listener自体がlocalでもloopback/private destinationはdefaultで保護されます。これは意図したSSRF保護です。明確なlocal testの場合だけ次を使います。
+## 監査ファイルが既にある
 
-```toml
-[safety]
-loopback_destinations = "allow"
-```
+`audit.path` に新しいファイル名か既存のディレクトリを指定します。以前の記録は残し、サービスの実行ユーザーに書き込み権限があるか確認します。
 
-監査decision traceで一致built-in ruleを確認します。必要serviceを隔離できる別network設計が可能なら、address class全体をallowしないでください。
+<a id="replayがsegmentを拒否する"></a>
 
-## HTTPが403、407、502、504を返す
+## 監査記録の再評価に失敗する
 
-- 403: `acl-evaluated`、`inspection-evaluated`、`action-executed`を確認
-- 407: 正確なHTTP Basic credentialを指定。hashはnewlineなしの`username:password`が対象
-- 502: DNS、upstream reachability、protocol、TLS trustを確認
-- 504: 正当に遅い処理を特定してからtimeoutを調整
+連番 1 から始まる未編集のファイルを 1 つ指定します。形式、連番、ハッシュの連鎖、署名、公開鍵、[再評価の上限](/ja/guides/audit-and-replay/)を確認します。鍵を指定した場合は対応する署名が必要です。先頭の数行が正常に見えても、途中までの結果は破棄します。
 
-CONNECT先portが`connect_ports`にない場合も403です。
+<a id="tui終了後にterminal表示が壊れる"></a>
 
-## TLS interceptionに失敗する
+## 終了後に端末の表示が崩れる
 
-1. destination hostnameがexact/suffix allowlistに一致するか確認
-2. 管理対象clientが設定CA certificateを信頼しているか確認
-3. CA private keyへ`chmod 0600`を実行。group-readable keyは拒否
-4. upstream certificateとDNS名がpublic rootでvalidateできるか確認
-5. clientのcertificate pinningを確認。pinned clientの失敗は想定動作で安全な回避は不可
-6. ALPNを確認。intercept connectionは`h2`と`http/1.1`に対応
+通常の終了時やパニックからの巻き戻し時には表示を復元します。強制終了した場合は、該当する端末で `reset` を実行するか新しい端末を開きます。次回は `Q` か Ctrl+C で終了してください。
 
-## audit fileがすでに存在する
+<a id="reloadが反映されない"></a>
 
-exact audit fileは上書きしません。新しいpathを選ぶか、`audit.path`を既存directoryにしてunique segmentを生成します。retention policyを満たすまで既存segmentを削除しないでください。
+## 設定を読み直しても反映されない
 
-## replayがsegmentを拒否する
-
-sequence、previous hash、record hash、checkpoint signature、checkpoint位置、pinned keyが不正な場合、policy評価前に停止します。sequence 1から始まるcompleteな1 segmentを指定してください。key pin時はそのkeyのcheckpointもsegment内に必要です。
-
-## TUI終了後にterminal表示が壊れる
-
-normal exitとunwindではterminalを復元しますが、SIGKILLやterminal emulator failureではcleanupできません。`reset`を実行するか新しいterminalを開きます。SIGINT/SIGTERMを使い、graceful shutdownが完了しなかった理由を調査してください。
-
-## reloadが反映されない
-
-hot reload対象はpolicy、destination guard、enforcement、inspectionだけです。listener、authentication、limit、TLS、UI/Hook、capture、audit変更はrestartします。validation/compatibility failure時は旧snapshotを維持するため、tracing warningを確認し、実際のcandidate fileへ`check-config`を実行してください。
+SIGHUP を使えるのは Unix で設定ファイルを指定して起動した場合です。運用ログの警告を確認します。失敗すると以前の設定が維持されます。実際のファイルを検証し、[再起動が必要な項目](/ja/reference/configuration/#hot-reload互換性)を調べます。

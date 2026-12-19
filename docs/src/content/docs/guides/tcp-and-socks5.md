@@ -1,85 +1,75 @@
 ---
-title: Static TCP and SOCKS5
-description: Configure fixed-upstream TCP relays and SOCKS5 CONNECT listeners safely.
+title: Choose static TCP or SOCKS5
+description: Reach a local server two ways and check who chooses the destination.
 publishedAt: 2026-08-31
-updatedAt: 2026-08-31
+updatedAt: 2026-12-20
 tags:
   - tcp
   - socks5
   - listeners
 sidebar:
-  order: 3
+  order: 8
 ---
 
-Freja provides two L4 entry points. A static TCP listener always selects one
-configured upstream. A SOCKS5 listener receives the destination from a CONNECT
-request.
+Choose **static TCP** for a fixed upstream and **SOCKS5 CONNECT** when the client supplies the destination. Use HTTP here only as a simple way to check the relay. Neither path waits for an interactive HTTP decision.
+
+```text wrap
+curl -> 127.0.0.1:9000 -> 127.0.0.1:9001   tcp-static
+curl -> 127.0.0.1:1080 -> 127.0.0.1:9001   socks5
+```
+
+Stop earlier examples. From the repository root start the test server **on 9001** in A and Freja in B. The headless example also opens HTTP port 8080. It permits loopback destinations for local testing.
+
+```sh title="Terminal A" wrap
+cargo run --manifest-path examples/http-test-server/Cargo.toml -- \
+  --bind 127.0.0.1:9001
+```
+
+```sh title="Terminal B" wrap
+cargo run -p freja -- run -c examples/config/headless/freja.toml
+```
 
 ## Static TCP relay
 
-```toml
+The example already contains this listener. In C, connect directly to its local port. `--noproxy '*'` keeps curl from consulting another HTTP proxy.
+
+```toml wrap
 [[listeners]]
 kind = "tcp-static"
 bind = "127.0.0.1:9000"
-upstream = "db.example.internal:5432"
+upstream = "127.0.0.1:9001"
 ```
 
-The listener applies requested-host policy, resolves DNS, checks every resolved
-address, connects with the configured timeout, and then relays both directions
-with idle timeout, byte counting, inspection, hooks, and audit.
+```sh wrap
+curl --noproxy '*' -i http://127.0.0.1:9000/healthz
+```
 
-Static TCP has no protocol-level authentication handshake, so Freja rejects a
-non-loopback bind even when `safety.allow_non_loopback` is true. Put another
-authenticated transport in front of it instead of treating source IP as an
-identity.
+Look for `200 OK` and `{"status":"ok"}`. Curl contacted 9000. The listener chose 9001. Static TCP has no authentication handshake and always requires a loopback bind.
 
 ## SOCKS5 CONNECT
 
-```toml
+```toml wrap
 [[listeners]]
 kind = "socks5"
 bind = "127.0.0.1:1080"
 ```
 
-Use remote DNS through the proxy with curl's `socks5h` form:
-
-```sh
-curl --proxy socks5h://127.0.0.1:1080 https://example.com/
+```sh wrap
+curl --noproxy "" --proxy socks5h://127.0.0.1:1080 -i \
+  http://127.0.0.1:9001/healthz
 ```
 
-Freja supports SOCKS5 CONNECT with IPv4, IPv6, and domain targets. It does not
-implement UDP ASSOCIATE or BIND.
+Expect the same JSON and a second `[received] GET /healthz` in A. This time the URL selects 9001. With a hostname, `socks5h` asks Freja to resolve it. IPv4, IPv6 and domain names work with CONNECT. BIND and UDP ASSOCIATE are unsupported. Stop A and B with Ctrl+C.
 
 ## Authenticated SOCKS5 exposure
 
-Non-loopback SOCKS5 requires RFC 1929 username/password authentication:
-
-```toml
-[safety]
-allow_non_loopback = true
-
-[[listeners]]
-kind = "socks5"
-bind = "0.0.0.0:1080"
-
-[listeners.authentication]
-credential_sha256 = "<SHA-256 of exact username:password>"
-```
-
-```sh
-curl --proxy socks5h://127.0.0.1:1080 --proxy-user 'username:password' https://example.com/
-```
-
-RFC 1929 credentials are cleartext on the SOCKS connection. Use the same
-protected-network and rate-limit precautions as HTTP Basic authentication.
-Audit events store only accepted/rejected outcomes, not identities or secrets.
+A non-loopback listener needs both `safety.allow_non_loopback = true` and [listener authentication](/reference/configuration/#socks5). Use the SHA-256 digest of the exact `username:password` bytes. RFC 1929 transmits credentials in clear text. Protect the route and rate-limit attempts externally. Authentication events record only acceptance or rejection.
 
 ## TCP detours
 
-An ordered ACL can select a replacement upstream before any application byte
-is sent:
+In Enforce, this optional policy example redirects TCP traffic for port 9001 before application bytes are sent. Replace the sample hostname with your own authorized destination.
 
-```toml
+```toml wrap
 [[policy.rules]]
 id = "detour-legacy-service"
 matcher = { kind = "all", value = [
@@ -89,6 +79,4 @@ matcher = { kind = "all", value = [
 action = { detour = { host = "sinkhole.example.internal", port = 9002 } }
 ```
 
-Detour rules must be restricted to TCP facts available before DNS. Freja runs
-the selected target through requested and resolved destination policy again and
-rejects a second detour as a routing loop.
+The rule must require TCP and use only facts available before DNS. Freja rechecks the replacement target and all resolved addresses and rejects a second detour as a loop. Both relay types share connection and idle timeouts, byte counters, inspection, hooks and audit.

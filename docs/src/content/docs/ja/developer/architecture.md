@@ -1,8 +1,8 @@
 ---
 title: アーキテクチャ
-description: Freja contributor向けのcrate境界、data flow、runtime snapshot、不変条件です。
+description: GET の受信から転送、表示、監査までを追い、7 つのクレートのどこに手を入れるかを調べます。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-15
+updatedAt: 2026-12-20
 tags:
   - アーキテクチャ
   - 開発者
@@ -10,152 +10,113 @@ sidebar:
   order: 1
 ---
 
-Frejaはframework非依存のsecurity decisionをruntime/wire処理から分離します。protocol固有のfact/actionはdomain modelに含めますが、wire parserやconcrete networking runtimeからは独立させます。Pingora型はadapterだけに存在し、domain、configuration、policy、inspection、audit、Hook、UIは依存しません。
+[最初の GET](/ja/guides/getting-started/) では、同じ取引 ID にループバック宛ての拒否と HTTP 200 が記録されます。これには 3 つの処理が関わります。ポリシーが保護対象のアドレスと判定し、Observe がその判定を記録にとどめ、対話フックが操作者の転送指示を待ちます。
 
-```mermaid
-flowchart TD
-    accTitle: Frejaのcomponentとdata flow
-    accDescr: configurationをHTTP、TCP、SOCKS5 pathで共有するpolicy snapshotへcompileし、上限付きaudit/UI eventをstorageとreplayへpublishします。
-    R[RawConfig] --> V[ValidatedConfig]
-    V --> C[CompiledConfig]
-    C --> S[ArcSwap policy snapshot]
-    L[Tokio listeners or Pingora ServerApp] --> H[Hyper HTTP/1 engine]
-    L --> T[Static TCP relay]
-    L --> K[SOCKS5 CONNECT]
-    H --> X[CONNECT tunnel or opt-in TLS interception]
-    H --> S
-    T --> S
-    K --> S
-    X --> S
-    S --> I[Streaming or preflight inspection]
-    I --> A[Bounded critical audit]
-    I --> E[Best-effort data-plane events]
-    E --> U[UI adapter and immutable UI events]
-    A --> J[Hash-chained JSONL and signed checkpoints]
-    J --> P[Offline replay]
-```
+<a id="decision-flow"></a>
 
-## Crate境界
-
-独立した非公開の`examples/http-test-server`は7 crateの外にある開発originです。
-`/lab`は固定された同一origin向けHTML/CSS/JavaScriptで、短いURL-encoded GET/POSTを
-送信します。application formのdecodeはexample内に置き、FrejaのHTTP解析、policy、
-TUI操作には関与しません。integration testはFrejaへ依存しますが、production crateから
-exampleへの依存はありません。[browser form lab](../../use-cases/browser-form-lab/)を参照してください。
-
-### `freja-domain`
-
-validated identifier、endpoint、runtime mode、目的別fact、finding、decision、trace、listener specificationを所有します。全connectionは`SessionId`、全HTTP exchangeは`TransactionId`を持ちます。async runtime、parser、Pingoraには依存しません。
-
-domain constructorはprimitiveでは表せない関係を維持します。HTTP statusは3桁の
-`HttpStatusCode`、finding offsetは空でない`ByteRange`であり、`Decision`はactionから
-traceのfinal-action categoryを導出します。actionとtraceが一致しないdecisionの
-deserializeは拒否します。
-
-### `freja-config`
-
-唯一のconfiguration compilerです。typestate pathにより、socketを開く前に不正なmode組み合わせ、zero bound、安全でないremote exposure、無制限capture、不正credential digest、empty CONNECT/interception allowlist、不正policy/detectorを拒否します。
-
-内部では`raw`がSerde向けTOML model、`validation`がsemantic/cross-field invariant、`compiled`がimmutableなpolicy/inspection programの構築を所有します。listener、resource limit、audit、inspection、TLSのruleは各stage内の担当moduleへ分離し、crate rootはstableなpublic APIだけを公開します。validated boundはnon-zero valueを使い、有効なcheckpoint signingとTLS interceptionは独立したoptional fieldの組み合わせではなくgroup化した型で表します。commandless/config-free startupでは`freja` composition rootが`RawConfig::default()`へloopback HTTP listener 1件を追加し、socketを開く前に完全なcompilerを通します。`freja-config`自体はlistenerを暗黙生成しません。
-
-### `freja-policy`
-
-宣言順first-match ACLを評価します。requested destinationをDNS前に確認し、その後destination guardとACLが全addressを評価します。detectorは`Finding`を生成し、inspection policyがtraced decisionへ変換します。fixed-pattern scannerはchunk間のbounded overlapを保持します。typed automatic/interactive Hookもwire accessなしでここに置きます。
-
-### `freja-audit`
-
-central redaction後にtyped version-2 eventをserializeし、replayはversion 1との互換性を維持します。status code、authentication結果、Hook stage/result、manual action、終了結果、schema version、hash、key、signatureはserialize直前までvalidatedな表現を保ちます。bounded channelと明示的fail-open/fail-closedはUI deliveryから独立しています。各recordは直前recordへlinkし、optional Ed25519 checkpointは外部pinされたkeyにより保持位置をauthenticateします。
-
-### `freja-proxy`
-
-transport behaviorを所有します。HyperがHTTP/1 absolute-formとCONNECTを処理し、Frejaが`Host`再生成、hop-by-hop除去、ambiguous framing拒否、body streamingを担います。CONNECT policyとupstream接続は200 commit前に完了します。static TCPとSOCKS5はdestination authorization、bounded relay、inspection、Hook、audit、metrics、shutdownを共有します。
-
-absolute-form転送の`ForwardTarget`はorigin-form URIを必ず保持します。`TargetAuthority`は検証済みhostとportを所有し、intercepted requestをCONNECT宛先へ固定します。HTTP/HTTPSの既定portを使うのはportの省略時だけです。明示された空・ゼロ・範囲外のportはdestination評価前に拒否します。
-
-public listener constructorはproxy所有の`ProxyLimits`を受け取り、TLS/capture setupもproxy所有のvalidated inputを使います。`freja-config`の値は`freja` composition rootで変換し、configuration/UI型をdata-plane crateへ漏らしません。
-
-TUIがattachedの場合に限り、proxy所有の`UiCaptureSettings`がplain explicit HTTP/1 streamへnon-blocking ingress observerを設置します。protocol parse/forwardingの正はHyperです。privateで上限付きのcapture-only framerは、content-length、chunked trailer、informational response、close-delimited responseを含むmessage境界を検出し、正確なRaw表示だけに使います。結果はbest-effort UI eventしか生成できず、trafficのaccept/reject/mutation/delayには影響できません。third-party HTTP wire-capture dependencyと汎用public parser APIは追加しません。
-
-TLS interceptionはhostname単位のopt-inです。CONNECT commit前にupstream TCPを確立し、downstream TLSをnegotiateして、選択された`h2`/`http/1.1` ALPNでupstream TLSを認証します。Rcgenはprotected CAからSAN付きleafを作り、host+ALPNのbounded cacheへ保存します。Hyperがintercepted HTTP/1.1/HTTP/2をdecodeし、semantic exchangeを同じ上限付きHTTP policy、inspection、typed Hook、audit、replay pipelineへ再接続します。
-TUIはこれらintercepted exchangeをsemantic表示します。persistent intercepted HTTP/1とHTTP/2 framingの正確なRaw captureは、transaction correlationを専用設計するまで意図的にunavailableです。
-
-trackedなsequential HTTP repeat executorはUI型へ依存せず、TUIから型付きの上限付きdraftを受け取ります。freshなflow IDを割り当て、policy inputとして元source IPだけを維持し、通常のdestination、HTTP policy、inspection、Hook、authenticated TLS、audit、replay fact境界へ再投入します。interactive pauseとlistener authenticationだけをskipします。request/result channelとresponse retentionはそれぞれboundedです。
-
-### `freja-ui`
-
-immutable snapshotを受け、isolated threadでRAII restoration guardのもとterminalを所有します。TUI modeではCLIがoperational tracingをbounded immutable UI eventへformatするため、raw terminalへ同時に書くproducerはありません。UI saturationはsnapshotまたはlog lineをdropしてmetricを増やします。interactive requestは別のbounded channel、paused-flow semaphore、timeout、oneshot responseを使います。
-traffic rowとrepeat workspaceは設定でboundedです。screen 1はHTTPを`TransactionId`、TCPを`SessionId`でcorrelateし、screen 2はevidence/log/statisticsを分離し、screen 3は複数のHTTP/1.1 repeat draftと各draftの最新resultだけを保持します。HTTP interactive modeはcompleteでboundedなrequest snapshotをoperatorへ1回送ります。HTTP/1.1 text editorはそのcopy済みsnapshotだけを所有し、boundedなNormal / Insert textとcursor stateに`vim-navigation`を使います。terminal keyの変換、escape済みsoft-wrap描画、validate済みdraftから原子的な型付きheader/body planへの変換はFrejaが引き続き所有します。method、target、version、routing、framingはdata planeの責務のままです。responseとTCP dataはTUI decisionを待ちません。
-
-domain所有の`EvaluationTarget` snapshotはruntime型を含まず、要求先または解決先の接続情報を表します。proxyがbest-effortな`DecisionMade` eventへ付帯し、composition rootのadapterがUIのboundedな`TraceSnapshot`へ評価結果と一緒に渡します。rendererは評価行に最新の解決先IPを後付けしません。このobserver情報はaudit schema、replay fact、policy評価を変更しません。
-
-### `freja`
-
-bootstrap/error-erasure境界です。複数listener、signal、audit writer、compatible SIGHUP reload、stored inputのverify/replayを所有します。compiled configurationをsubsystem所有runtime inputへ変換し、UI非依存data-plane eventを現在のpresentationへadaptします。listener起動前に通常terminal tracing writerまたはbounded TUI routerを選び、terminal threadをjoinする前にrouterを切断します。production multi-listener runtimeはTokioを使い、generic Pingora 0.8.1 `ServerApp` adapterもcompile-testします。
-
-準備中・実行中のTUIリソースは、tracing経路とterminal channelまたはthread handleを同じ型にまとめます。repeatの準備もexecutorとrequest/resultの両端をまとめます。終了契機は通常の終了要求、その他の失敗、取得済みのaudit結果を区別します。signalエラーも同じdrain処理を通り、audit失敗時もterminal threadをjoinします。完了済みaudit taskを二度pollしません。
-
-## Decision flow
+## 1 件の GET を追う
 
 ```mermaid
 sequenceDiagram
-    accTitle: destination authorizationのsequence
-    accDescr: clientのtargetをDNS前に検査し、解決後は全addressを検査して、許可されたaddressだけへ接続してauditします。
-    participant Client
-    participant Proxy
-    participant Policy
-    participant DNS
-    participant Upstream
-    participant Audit
-
-    Client->>Proxy: target and request metadata
-    Proxy->>Policy: RequestedTargetFacts
-    Policy-->>Proxy: Decision + DecisionTrace
-    Proxy->>DNS: resolve allowed hostname
-    DNS-->>Proxy: all IP answers
-    loop every resolved address
-        Proxy->>Policy: ResolvedTargetFacts
-        Policy-->>Proxy: guard + ACL decisions
-    end
-    Proxy->>Upstream: connect selected allowed address
-    Proxy->>Audit: facts, decisions, lifecycle
+    accTitle: Observe で最初の GET を受け取ったときの流れ
+    accDescr: 要求先と名前解決後の各アドレスを確認し、ループバック宛ての拒否を記録します。操作者が続行するとサーバーへ転送します。
+    participant C as curl
+    participant F as freja-proxy
+    participant P as freja-policy
+    participant U as TUI
+    participant S as サーバー
+    C->>F: GET http://127.0.0.1:3001/get?...
+    F->>P: RequestedTargetFacts
+    P-->>F: Allow
+    F->>P: ResolvedTargetFacts
+    P-->>F: HttpReject (Observe)
+    F->>P: HTTP リクエストの情報
+    P-->>F: Allow
+    F->>U: 上限内のリクエストのコピー
+    U-->>F: c (Continue)
+    F->>S: GET /get?...
+    S-->>F: 200 OK
+    F-->>C: 200 OK
 ```
 
-HTTP request/response factとinspection findingは追加policy stageになりますが、requested/resolved authorizationを迂回しません。
+図は HTTP メッセージの流れです。操作待ちの間に上流への TCP 接続が既に開いている場合があります。ホスト名なら名前解決の前に要求先を評価し、解決後は得られたすべてのアドレスを確認します。転送先を変更した場合も同じ検査を繰り返します。応答の検査、監査への送信、画面更新は図から省いています。
 
-## Reload state
+<a id="crate境界"></a>
 
-1 immutable snapshotがACL、destination guard、enforcement mode、inspection program/mode、policy generationを保持します。compatible SIGHUP candidateはparse、validate、compile完了後に1回の`ArcSwap`で置換します。taskは旧snapshotか新snapshotのどちらかを見て、fieldの混在はありません。resourceを所有する設定はrestart-onlyです。
+## 変更する場所を探す
 
-## Core invariant
+| 変更するもの | 担当 |
+| --- | --- |
+| 起動、シグナル、再評価 | `freja` |
+| TOML、初期値、検証 | `freja-config` |
+| 識別子、評価の入力と根拠 | `freja-domain` |
+| ルール、検出器、フック | `freja-policy` |
+| ソケット、HTTP、中継 | `freja-proxy` |
+| 画面、エディター | `freja-ui` |
+| 機密情報のマスキング、記録、署名 | `freja-audit` |
 
-- 選択する全DNS addressをauthorizeし、detour/new destinationも同じ検査へ戻す
-- CONNECT tunnel commit後にHTTP responseを出さない
-- body mutationはdecoded-body typeへ適用しframingを再構築する
-- forwardingはUI publicationを待たず、critical audit failureを黙殺しない
-- default runtimeはTui + Observe + Interactive、標準headless profileはHeadless + Enforce + Disabled。Observeはpolicy actionを実行せず、interactiveなoperator decisionは引き続き有効。各choiceは独立
-- payload capture、TLS interception、remote exposureはopt-in
-- connection、header、body prefix、cache、header/body read、upstream connect、relay無通信、paused flow、channelはbounded
-- library crateはunsafeを禁止し、concrete error enumを公開する
+### `freja`
+
+CLI が Tokio の待ち受け、シグナル、監査の書き込み、再送処理、オフライン再評価を管理します。コンパイル済みの値を各処理の設定型に変換し、通信イベントを画面に渡します。エラーを `AppError` にまとめるのはこの境界だけです。ライブラリは具体的なエラー型を公開し、unsafe を禁止します。
+
+起動時に通常のログ出力か TUI 用の有限キューを選びます。ログの送り先と端末スレッド、再送処理と送受信チャネルはそれぞれまとめて管理します。シグナルのエラーや監査の失敗でも共通の終了処理を通ります。端末スレッドの終了を待つ前にログ経路を外し、結果を取得済みの監査タスクは再度ポーリングしません。
+
+### `freja-config`
+
+`RawConfig → ValidatedConfig → CompiledConfig` の順に、TOML の読み取り、項目間の検証、変更不能なポリシーと検査プログラムの構築を行います。ファイルを指定しないときは CLI が `RawConfig::default()` にローカル HTTP の待ち受けを 1 件追加し、同じコンパイラーを通します。ファイルには待ち受けを明記する必要があります。
+
+各段階の実装は `raw`、`validation`、`compiled` にあります。上限が正か、公開範囲や認証、モードの組み合わせ、TLS の入力、記録範囲、ルール、検出器が正しいかを待ち受け前に検証します。署名と TLS 復号の必須項目は、それぞれひとまとまりの型にします。
+
+### `freja-domain`
+
+接続ごとに `SessionId`、HTTP の 1 往復ごとに `TransactionId` を割り当てます。接続先、待ち受け、モード、入力、検出結果、判断をランタイムやパーサーに依存しない型で表します。`HttpStatusCode` は 3 桁、`ByteRange` は空でない範囲に限ります。`Decision` は動作から記録用の分類を導き、復元時に矛盾があれば拒否します。
+
+### `freja-policy`
+
+各段階で宣言順に最初に一致した ACL ルールを使います。接続先の保護は別に動作します。固定パターン検査は前の読み取りの末尾を必要な範囲だけ保持します。検出器が `Finding` を返し、ポリシーが根拠の `DecisionTrace` を伴う `Decision` に変換します。[型付きフック](../hooks/)には通信中のセッションを渡さず、コピーと変更計画を使います。
+
+### `freja-proxy`
+
+HTTP の状態管理は Hyper 1.x が担当します。Freja は宛先を検証し、`Host` を再生成し、接続ごとのヘッダーを取り除き、曖昧なメッセージ境界を拒否して本文を順次転送します。`ForwardTarget` には origin-form の URI が必要です。`TargetAuthority` がホストとポートを検証します。ポート省略時だけ既定値を使い、空、0、範囲外の明示指定は評価前に拒否します。
+
+- CONNECT の成功応答前に上流 TCP を確立します。許可されたホスト名の復号には保護された CA、rcgen が作る SAN 付き証明書、ホストと ALPN ごとの上限付きキャッシュを使います。選ばれた `h2` または `http/1.1` で上流 TLS を検証します。内部の HTTP は CONNECT 宛先に固定し、Hyper を通して通常のポリシーと監査に渡します。
+- 固定 TCP と SOCKS5 は接続先の検証、中継、検査、フック、計測、終了処理を共有します。構築時には `ProxyLimits` とプロキシ固有の TLS・記録設定を受け取ります。任意の Pingora 0.8.1 `ServerApp` アダプターは CLI の起動処理から独立しており、コンパイルを検証します。[エンジンの責務](../engine-boundary/)も参照してください。
+- TUI 使用時だけ `UiCaptureSettings` により平文 HTTP/1 の受信データを区切ります。長さ、チャンク末尾のトレーラー、情報応答、切断で終わる応答を識別し Raw 表示に使います。この処理は転送に影響しません。復号した HTTP やローカル応答は解析結果だけを表示します。
+- 再送処理は下書きを順に受け取り、新しい ID を発行し、評価には元のクライアント IP を使います。接続先、HTTP ポリシー、検査、フック、TLS、監査、再評価用の記録を再び通し、入口の認証と対話操作は省きます。送受信キューと応答の保持量に上限があります。
+
+### `freja-ui`
+
+専用スレッドが端末を所有し、RAII ガードで復元します。画面更新が追いつかないときは表示やログを破棄して計数します。対話要求は別の有限キュー、セマフォ、期限、1 回限りの応答経路を使います。上限に収まる完全なリクエストだけを 1 回止めます。応答と TCP は操作を待ちません。
+
+エディターはコピーを保持し、`vim-navigation` が Normal / Insert の入力とカーソルを管理します。Freja はキー変換、制御文字の処理、折り返し、ヘッダーと本文の一括変更の検証を担当します。経路とメッセージ境界はプロキシ側で管理します。[画面の操作方法](/ja/guides/tui-and-hooks/)も参照してください。
+
+### `freja-audit`
+
+監査の有限キューには独立した失敗時の方針があります。検証済みイベントは機密情報を伏せてから JSON への変換とハッシュ計算を行い、直前の記録に結び付けます。Ed25519 署名による真正性の確認には別に信頼した公開鍵が必要です。新規記録は[形式 2](/ja/reference/audit-schema/)を使い、再評価では形式 1 にも対応します。
+
+<a id="reload-state"></a>
+
+## 設定の切り替え
+
+SIGHUP では新しい設定全体をコンパイルして互換性を確認し、ACL、接続先の保護、適用モード、検査プログラムと方式、ポリシー世代を 1 回の `ArcSwap` で入れ替えます。読み手が異なる世代の項目を混ぜることはありません。動作中の検査は開始時のプログラムと適用モードを維持します。リソースの変更には再起動が必要です。
 
 ## ルール確認の根拠
 
-policy evaluatorは既存の`Decision`とともに、実際に選んだ借用`RuleDefinition`を返します。
-ACL evaluatorは宣言順の設定への借用、正確な評価件数、先頭64件の結果を格納した固定長
-配列も返します。結果は実際の評価中に記録し、UI描画による再評価やrequest factの
-借用保持は行いません。proxyはobserverがある場合だけ、同じ`DecisionSnapshot`のenforcementとともにsnapshot化
-します。rule IDによる結合やreload後のpolicy参照は行いません。継続中のscannerは元の
-inspection programとenforcementを保持し、UI用にpolicy履歴を保存しません。
+評価処理は判断と一緒に、採用した `RuleDefinition` への参照と ACL の結果ごとの件数を返します。画面が接続されていれば、プロキシが同じ時点の根拠を `EvaluationTarget` とともに `DecisionMade` に付け、変換処理を通して `TraceSnapshot` を画面に渡します。これで設定変更後もアドレス、定義、判断の対応を保てます。画面で再評価したり ID から新しい定義を引き直したりしません。
 
-`freja-policy::evidence`がboundedなlocal定義表現を所有します。条件とアクションは
-serialize時に各16 KiBで制限し、不完全なら明示します。ACLでは既定動作と先頭64件までの
-宣言を追加保持し、宣言一覧全体を16 KiBに制限します。宣言には実際の不一致・情報未取得・
-一致・first-matchによる未評価を付けます。空のACLを明示し、一覧を省略しても件数は
-全宣言について保持します。採用ruleの定義は別途上限内で保持します。composition rootのbest-effort
-adapterが`RuleEvidence`を渡し、`freja-ui`がtraceとともに保持します。このためUIの
-`tui` featureを無効にしてもpolicy依存は存在し、ratatuiのみoptionalのままです。
-`UiEvent`のserializeでは機密の定義fieldを除外し、audit eventとreplayにも追加しません。
+| 保持する情報 | 上限 |
+| --- | --- |
+| 採用した条件と動作 | 各 16 KiB |
+| 宣言順の ACL 定義と結果 | 先頭 64 件、合計 16 KiB。件数は全ルールを対象に集計 |
+| 一致理由 | 64 件。項目名と値は各 1 KiB |
+| リクエストの概要 | 16 KiB |
 
-TUIは保持する評価にprocess内で再利用しないIDを付け、Diagnosticsのアクセスを
-TransactionId/SessionIdで固定します。追加保持は開いている詳細一件だけです。
-到着・reloadで対象を置き換えず、削除された選択は明示的なnavigationまで欠落として
-扱います。描画・入力はpolicyや通信を変更しません。
+省略は明示します。Diagnostics はプロセス内の評価 ID と取引または接続の ID によって、詳細を 1 件固定します。保持上限で消えた選択は欠落として扱います。定義は画面イベントのシリアライズ、監査、再評価に含めません。`freja-ui` は ratatui 無効時も `freja-policy::evidence` を使います。
+
+<a id="core-invariant"></a>
+
+## 変更時に守ること
+
+- 判断やドメインモデルに Pingora 型とランタイム型を持ち込みません。7 クレートの[依存関係テスト](../testing/)を維持します。[テストサーバー](../../use-cases/browser-form-lab/)は独立した非公開の開発用ワークスペースです。
+- CONNECT 確立後に失敗したらトンネルを閉じて監査します。本文の型付き変更はデコード後に行い、送信前にメッセージ境界を組み直します。
+- 画面、ポリシー適用、フック、TLS を独立に選べるようにします。接続、バイト数、キュー、キャッシュ、操作待ち、各処理時間に上限を設けます。外部公開、本文の記録、TLS 復号には明示的な設定が必要です。

@@ -2,18 +2,17 @@
 title: Browser form lab has moved
 description: Find the new Use cases pages from the previous guide and its bookmarked sections.
 publishedAt: 2026-09-06
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 sidebar:
   hidden: true
 pagefind: false
 prev: false
 next:
   link: /use-cases/browser-form-lab/
-  label: Lab overview and page map
+  label: Lab overview
 ---
 
-This lab is now in **Use cases**. Start with the [lab overview and page map](../../use-cases/browser-form-lab/),
-or follow the destination for your bookmarked section below. This page keeps the old URL and known anchors usable.
+Start at the [lab overview in Use cases](../../use-cases/browser-form-lab/) or choose the section where you left off.
 
 ## Quickstart
 
@@ -27,7 +26,7 @@ Then continue to [POST, editing, rejection, Repeat and the direct control](../..
 
 ## Web surfaces
 
-[Five paths, receipts, errors and existing JSON/curl](../../use-cases/browser-form-lab/http-contract/#web-surfaces).
+[Five paths, receipts, errors and the existing JSON API](../../use-cases/browser-form-lab/http-contract/#web-surfaces).
 
 ## Failure and re-entry
 

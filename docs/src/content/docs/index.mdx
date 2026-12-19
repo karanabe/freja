@@ -1,17 +1,17 @@
 ---
 title: Freja documentation
-description: Configure, operate, secure, and extend the local-first explainable inspection proxy.
+description: Pause a request, inspect a policy decision and compare responses with Freja on your own machine.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-12-20
 tags:
   - overview
   - proxy
 template: splash
 hero:
-  title: See what your proxy decided—<span>and why.</span>
-  tagline: Freja is a local-first L4/L7 inspection proxy with deterministic policy traces, bounded inspection, typed hooks, and privacy-aware audit records.
+  title: Pause a request. <span>See what happens.</span>
+  tagline: Freja is a local HTTP and TCP proxy. Inspect an HTTP request in your terminal and decide what reaches the server.
   actions:
-    - text: Get started
+    - text: Send your first GET
       link: /guides/getting-started/
       icon: right-arrow
     - text: Explore use cases
@@ -28,39 +28,38 @@ import SectionLink from '../../components/SectionLink.astro';
 
 <section class="landing-intro not-content" aria-labelledby="landing-intro-title">
   <div>
-    <p class="landing-eyebrow">Interactive by default</p>
-    <h2 id="landing-intro-title">Inspect local traffic without hiding the decision path.</h2>
+    <p class="landing-eyebrow">On first launch</p>
+    <h2 id="landing-intro-title">Curl is waiting. <span>Choose what to send.</span></h2>
   </div>
-  <p>Start locally with the TUI, observe-only policy evaluation, and bounded interactive HTTP decisions. The standard headless profile disables hooks and enables enforcement. TLS interception, remote exposure, and payload capture remain explicit opt-ins.</p>
+  <p>Start Freja without arguments to listen on 127.0.0.1:8080. Press c to forward a paused request or r to reject it. By default Freja records policy denials without enforcing them and keeps HTTPS encrypted.</p>
 </section>
 
-<nav class="landing-links not-content" aria-label="Freja principles">
-  <SectionLink icon="trace" number="01" title="Explain every action" href="/guides/policy-and-inspection/">
-    Every policy decision carries its generation, matched rule, observed facts, and final action.
+<nav class="landing-links not-content" aria-label="Choose a task">
+  <SectionLink icon="trace" number="01" title="Explain a 200 response" href="/guides/tui-and-hooks/">
+    Find the rule that chose rejection and see why the server still received the GET.
   </SectionLink>
-  <SectionLink icon="limits" number="02" title="Bound every resource" href="/reference/configuration/#limits">
-    Connections, body prefixes, channels, timeouts, paused flows, and certificate caches have explicit limits.
+  <SectionLink icon="limits" number="02" title="Edit and resend a POST" href="/guides/edit-and-repeat/">
+    Change one value in a copy and compare the two bodies that arrived at the server.
   </SectionLink>
-  <SectionLink icon="audit" number="03" title="Keep evidence local" href="/guides/audit-and-replay/">
-    Audit records are redacted, hash chained, optionally signed, and replayable against a new policy.
+  <SectionLink icon="audit" number="03" title="Try a policy offline" href="/guides/audit-and-replay/">
+    Evaluate an audit file with another configuration without making a network request.
   </SectionLink>
 </nav>
 
 <section class="landing-setup" aria-labelledby="landing-workflow-title">
   <div class="not-content">
-    <p class="landing-eyebrow">First local request</p>
-    <h2 id="landing-workflow-title">Validate, run, inspect.</h2>
-    <p>Validate the built-in configuration, start Freja without arguments, then send one HTTP request through the loopback proxy.</p>
-    <a href="/guides/getting-started/">Run the quick start <span aria-hidden="true">→</span></a>
+    <p class="landing-eyebrow">From a source checkout</p>
+    <h2 id="landing-workflow-title">Start without a <span>configuration file.</span></h2>
+    <p>Use Rust 1.98 or newer with Cargo. From the repository root, check the built-in settings and open the terminal interface.</p>
+    <a href="/guides/getting-started/">Set up the local server and curl <span aria-hidden="true">→</span></a>
   </div>
 
-  <div role="region" aria-label="Freja quick start">
+  <div role="region" aria-label="Start Freja">
     ```sh frame="terminal" wrap
-    $ cargo build --release -p freja
-    $ ./target/release/freja check-config
+    $ cargo run -p freja -- check-config
     configuration valid: 1 listener(s), policy generation 1
 
-    $ ./target/release/freja
+    $ cargo run -p freja
     ```
   </div>
 </section>

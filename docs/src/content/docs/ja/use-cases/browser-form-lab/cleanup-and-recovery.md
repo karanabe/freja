@@ -1,8 +1,8 @@
 ---
 title: 終了と復旧
-description: 今回のlabを終了し、専用profileを削除して、失敗からの復帰と観察記録を確認します。
+description: ブラウザーを元に戻し、今回のファイルを確認します。送信に失敗した場合の対処法も調べられます。
 publishedAt: 2026-09-06
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 tags:
   - tui
   - interception
@@ -12,84 +12,69 @@ sidebar:
   label: 終了と復旧
 prev:
   link: /ja/use-cases/browser-form-lab/interventions/
-  label: POSTと介入操作
+  label: POST の編集・拒否・再送
 next:
   link: /ja/use-cases/browser-form-lab/http-contract/
-  label: Web/API契約
+  label: フォームの送信先と応答
 ---
 
-**前提：** labを利用し、terminalとprofile変数を残しているか、失敗した試行からの復帰が必要な状態です。このpageでは終了と後片付けを行い、[失敗からの復帰](#failure-and-re-entry)と[上限・観察記録](#bounds-and-observation-record)を確認します。process停止前に[POSTと介入操作](../interventions/)のpending操作を処理してください。残す記録はsyntheticなものだけにし、responseの調査には次の[Web/API契約](../http-contract/)を使います。
-
-[lab概要とpage map](../#page-map)
+送信したまま応答がない場合は、終了前に[状態を確認](#failure-and-re-entry)します。[準備](../setup/)で使った端末は開いたままにします。[実習の全体像](../#page-map)に戻れます。
 
 <a id="cleanup"></a>
-
 <a id="step-11"></a>
-
 <a id="11-終了して後片付けする"></a>
 
 ## 終了して後片付けする
 
-**操作と表示：** 自分のpending requestを完了またはrejectし、Repeat送信中なら完了を待ちます。
-今回開いた専用browser windowをすべて閉じます。Terminal Bで**Q**またはCtrl+Cを押し、通常のterminalへ
-戻ることを確認します。Terminal AはCtrl+Cで停止し、shellへ戻ります。
-停止するのは今回自分で起動したprocessだけです。browser/OSのproxy設定を手動変更した場合は、
-通常の閲覧へ戻る前に元の値へ戻します。
+1. 一時停止中の通信を転送または拒否し、再送の終了を待ちます。実習用ブラウザーを閉じ、専用プロファイル以外のプロキシ設定を変更していたら元に戻します。
+2. B の **2 → Operational logs** で `audit segment created` のパスを控え、`Q` か Ctrl+C で終了します。A は Ctrl+C で終了します。今回起動したプロセスだけを止めてください。
+3. C で今回作成した一時ディレクトリを確認します。空行は変数が未設定または空の場合に出ます。
 
-Terminal Cで、作成した使い捨てprofileのpathを確認します。
-
-```sh
+```sh wrap
 printf '%s\n' "${lab_proxy_profile:-}" "${lab_direct_profile:-}" "${lab_firefox_profile:-}"
 ```
 
-該当browser processが終了してから、必要なら表示されたlab directoryを削除します。
-上の空行は、その選択肢を使わなかったという意味です。同じshellで、実際に作成した
-profileのコマンドだけを選びます。各`${variable:?}`は[専用browserの設定](../setup/#dedicated-browser)で説明したとおり、
-未設定・空のpathでの実行を止めます。
+:::caution[削除前にパスを照合する]
+ブラウザーのプロセスが終了してから、準備時に表示したパスと 1 件ずつ照合します。`${variable:?}` が防ぐのは未設定と空の値だけです。特定できないディレクトリは削除せず、ワイルドカードも使いません。実際に作ったものだけ次のコマンドで削除できます。
+:::
 
-Chromiumの場合（二行目は[直通対照](../interventions/#direct-control)で直通profileを作った場合だけ）：
+Freja 経由の Chromium
 
-```sh
+```sh wrap
 rm -r -- "${lab_proxy_profile:?}"
+```
+
+[直接接続用の Chromium](../interventions/#direct-control) も使った場合のみ
+
+```sh wrap
 rm -r -- "${lab_direct_profile:?}"
 ```
 
-Firefoxの場合、lab processが終了してから：
+Firefox の一時プロファイル
 
-```sh
+```sh wrap
 rm -r -- "${lab_firefox_profile:?}"
 ```
 
-**Evidenceと残るfile：** `/lab`にfixtureの履歴・payload保存はありませんが、browser profileは
-自身のfileを持ち、Frejaの既存audit writerはsampleのaudit pathへ
-`freja-<timestamp>-<pid>-<collision>.jsonl`を作成します。
-運用出力の`audit segment created` pathを確認します（TUI使用中はDiagnosticsのlog）。
-今回のsegmentを特定してから、必要に応じて保管・削除してください。
-他runのaudit fileまで一括削除しないでください。build artifactは残ります。
-sensitiveなtrafficを含むterminal録画等は残さないようにします。
+フォームには送信履歴が残りません。ビルド成果物と `freja-*.jsonl` は残ります。監査ファイルは先ほど控えたものだけを保管・削除の対象にします。機密情報を含む画面録画などは残さないでください。
 
 <a id="failure-and-re-entry"></a>
 
 ## 失敗からの復帰と再入力
 
-失敗時は現在の**Last submitted bytes**、対応するTUI transaction、Terminal Aを確認してから
-次の試行へ進みます。request完了またはbrowser待機終了後、Return to inputで値を保持したまま
-case欄へ戻り、caseを変えて明示的にSendします。pending中は追加送信を無効にし、前のresponseを
-消します。自動retry、POST navigation、redirect追従、履歴の再送は行いません。
-45秒のbrowser待機をabortしても送信済みbyteを撤回できず、未到達の証明にもなりません。
+**Last submitted bytes**、B の該当取引、A のログを見比べます。応答を待つ間は送信ボタンが無効になり、前の応答が消えます。自動再送はありません。処理が終わったら **Return to input** で値を残したまま入力欄に戻り、ラベルを変えて送信します。
 
-| 症状・制御した確認例 | 見る場所と操作 | Evidenceと復帰 |
-| --- | --- | --- |
-| case不正・ページでの入力上限超過 | browserの検証表示。例えば`界`86文字（UTF-8で258 bytes）。 | Sendを止める。byte上限内へ短くする。新しいTUI/origin requestはないはず。 |
-| ページ・入力操作・styleが欠ける | Terminal Bの`/lab`、`/lab/app.js`、`/lab/style.css`のpause。 | 各requestをcontinue。期限切れ後は入口GETをreloadして新pauseを扱う。browserでJavaScript無効の場合もformは操作できない。 |
-| Send後に待機 | Trafficで対応paused transactionを照合。 | 30秒以内に判断。待機だけではpauseや未到達を確定できない。 |
-| 400 / 415のlab receipt | browserの`received`と`interpretation.reason`。 | originはformとして受け付けないbyteを受信した。入力または編集を直し、新しい試行へ。 |
-| labの413・表示省略 | error、omission flag、下記byte上限。 | byte/headerを取得できない場合がある。入力を減らし、欠落を空値と解釈しない。 |
-| 判断timeoutの対照確認 | 新caseを送り意図的に30秒超判断せず、行と両terminalを確認。 | sampleは504 `interactive interception failed`、auditは`failed`。他broker失敗でも共通なので、意図した待機を追加証拠にする。次は新case。 |
-| origin未起動・停止 | 前の試行完了後、Terminal AだけをCtrl+Cで止め、新caseを送る。 | 通常proxyの502だが起動・network失敗で表示は異なり得る。origin receiptはない。[originのready確認](../setup/#origin-readiness)で再起動・ready確認し、再入力で新caseを送る。 |
-| network error・45秒でbrowser待機終了 | 両processの起動と、Freja側でまだpendingかを確認。 | 到達は未確認。旧transactionを調べて処理してから次を送る。 |
-| echoはあるがTUI transactionがない | [直通対照](../interventions/#direct-control)とbrowser proxy設定を比較。 | Freja経由は未確認。proxied profileへ戻し、新transactionで照合する。 |
-| `r`・`s`・移動が意図どおりでない | editorのInsert modeやpane拡大を確認。 | Escまたは`jj`でInsertを抜け、Normal modeの`q`でeditor draftを破棄。その外では`q`で拡大を閉じ、`1`でTraffic/Flowsへ。操作キーをbodyへ入力しない。 |
+| 症状 | 確認と復旧 |
+| --- | --- |
+| 入力エラー | 値を短くします。`界` は 86 文字で 258 バイトになり、画面の検証で送信が止まります。 |
+| 画面が不完全 | JavaScript を有効にし、`/lab`、`/lab/app.js`、`/lab/style.css` を転送。期限切れなら `/lab` を再読み込みします。 |
+| 応答がない | B の停止中の行を確認します。45 秒でブラウザーの待機が終わっても、既に届いた可能性があります。先に前の取引を確認します。 |
+| キーが効かない | Esc か `jj` で Insert を抜け、Normal の `q` で編集を破棄します。拡大表示も `q` で閉じ、`1` で一覧へ戻ります。 |
+| 400 / 415 | `received` と `interpretation.reason` で本文やヘッダーを確認します。 |
+| 413 | 入力を短くします。上限による省略を空の値と混同しないでください。 |
+| 502 | A が起動しているか確認し、[再起動して応答を確認](../setup/#origin-readiness)します。 |
+| 504 | 30 秒の期限切れでは `interactive interception failed` と監査の `failed` が出ます。別の対話処理の失敗でも同じ表示になるため経過時間も確認します。 |
+| 応答はあるが行がない | [直接接続](../interventions/#direct-control)か確認し、プロキシ設定を戻して新しいラベルで試します。 |
 
 <a id="bounds-and-observation-record"></a>
 
@@ -97,25 +82,11 @@ case欄へ戻り、caseを変えて明示的にSendします。pending中は追�
 
 | 対象 | 上限 |
 | --- | --- |
-| field | `case`と`message`の二項目だけ。重複・未知・欠落を拒否。空messageは許可。 |
-| case | ASCII英数字・`_`・`-`の1〜32文字 |
-| message | UTF-8で0〜256 bytes。`maxlength`だけでなくbrowser/server双方で検証。 |
-| encoded query/body | 各2 KiB。不正percent encoding・非UTF-8 fieldを拒否。 |
-| receiptのheader/URI | header値32件まで、name/value合計1 KiB。URI prefixは2 KiBまでで省略flag付き。 |
-| response/browser表示 | 各64 KiB。過大responseの読取を止め、整形で増えたtextは省略を明示。 |
-| 既存origin/interactive sample | body guard 1 MiB、escaped stdout body preview 4 KiB。interactive body 16 KiB、判断timeout 30秒。 |
+| `case` | ASCII 英数字、`_`、`-` で 1～32 文字 |
+| `message` | UTF-8 で 0～256 バイト。ブラウザーとサーバーの両方で検証 |
+| 変換後のクエリまたは本文 | 2 KiB。上記 2 項目が 1 つずつ必要。エスケープと UTF-8 を検証 |
+| 受信結果 | ヘッダー値は 32 件、名前と値の合計 1 KiB。URI は先頭 2 KiB。省略時は表示あり |
+| 応答とブラウザー表示 | 各 64 KiB。整形後の表示が長い場合は省略を明記 |
+| サーバーと対話設定 | サーバー本文 1 MiB、ログの抜粋 4 KiB、対話操作の本文 16 KiB、操作待ち 30 秒 |
 
-exampleは7 production crateの外にある独立した非公開workspaceで、既存echo captureと
-request logを再利用します。policy、enforcement既定値、TUIの編集境界、audit/replay schemaを
-labのために変更しません。live出力は意図的に非redactなので、audit captureがmetadata-onlyでも
-synthetic dataだけを使います。
-
-[developer tests](../../../developer/testing/#browser-form-fixture)はlocal HTTP契約、実Frejaの
-介入経路、Chromium動作を確認します。browser失敗・遅延simulationやtyped brokerでの判断は
-自動fixtureであり、maintainerによるbrowser＋TUI利用観察ではありません。
-各手動stepはrevision、browser/OS・proxy設定、case、HTTP/1.1の根拠、元/新transaction ID、
-origin到達、再入力、迷った操作を記録します。未実施stepは**未観察**としてください。
-実credentialやpayloadを保存せず、tests成功だけでoperatorのOutcomeや使いやすさの改善を
-達成済みにしないでください。
-
-Firefox/macOS実機と、maintainerによる一連のbrowser＋TUI通し操作は引き続き**未観察**です。Chromiumの自動fixture、実TUIの限定確認、未送信画像では代替できません。
+手動で確認するときはリビジョン、ブラウザー、OS、プロキシ設定、ラベル、HTTP バージョン、元と再送の ID、到着、復旧、迷った操作を記録します。実施していない箇所は未確認とし、実データは残しません。[自動テスト](../../../developer/testing/#browser-form-fixture)だけでは使いやすさを判断できません。Firefox と macOS の実機、保守担当者による一連の手動操作は未確認です。[応答の項目](../http-contract/)も参照できます。

@@ -1,8 +1,8 @@
 ---
-title: Threat model
-description: trusted input、attack surface、実装済みcontrol、operatorに残るriskです。
+title: 脅威モデル
+description: 導入前に、何を信頼するか、どの入力を検証するか、運用で補う対策は何かを確認します。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 tags:
   - セキュリティ
   - threat-model
@@ -11,85 +11,96 @@ sidebar:
   order: 4
 ---
 
-Frejaはattacker-controlled connection、protocol metadata、DNS answer、payload byte、replay inputを受け取り、security decisionを行い、TLS CA keyを保持する場合があります。configuration、signing key、CA material、binary、local OS環境はtrusted administrative inputです。remote control planeはscope外です。
+:::caution[拒否の判定に頼る前に適用モードを確認する]
+組み込み設定は Observe です。ACL、接続先の保護、CONNECT のポート制限、検出器による拒否が記録されても、通信は届く場合があります。遮断が必要なら [Enforce](../../guides/policy-and-inspection/) を選びます。認証、プロトコルの検証、手動の拒否は Observe でも有効です。
+:::
 
-## Assetと境界
+接続元、プロトコルの情報、DNS 応答、通信内容、再評価の入力は信頼しません。管理者が用意した設定、署名鍵、認証局（CA）の証明書と鍵、実行ファイル、ローカルの OS 環境を信頼します。遠隔操作用の管理機能はありません。
 
-assetには次があります。
+<a id="assetと境界"></a>
 
-- client/upstreamのconfidentialityとintegrity
-- policy identityとdecision trace integrity
-- service availabilityとresource budget
-- authentication materialとintercepted plaintext
-- audit continuity、captured evidence、checkpoint signing key
-- TLS interception CA private key
+## 保護する情報と境界
 
-untrusted dataはTCP/SOCKS handshake、Hyper parsing、DNS、TLS handshake、streaming inspection、Hook mutation、TUI input、audit serialization、replay parsingを通過します。
+- クライアントと接続先の通信の機密性と完全性
+- 適用したポリシーの識別情報と判断の根拠
+- サービスの可用性とリソースの上限
+- 認証情報と復号した平文
+- 監査記録の連続性、保存した証拠、チェックポイントの署名鍵
+- TLS 復号に使う CA の秘密鍵
 
-## 実装済みcontrol
+外部入力を扱う箇所は TCP と SOCKS の接続処理、Hyper の解析、名前解決、TLS の確立、通信の検査、フックでの変更、画面の入力、監査記録の生成、再評価時の読み取りです。
 
-### 公開とdestination選択
+<a id="実装済みcontrol"></a>
 
-- listenerはdefaultでloopback限定。remote HTTP/SOCKS5はopt-in+認証、remote static TCPは拒否
-- configurationには正確な`username:password`のSHA-256だけを保存。constant-time比較、一時decoded credentialのzero化、forward前strip、outcome-only auditを実施
-- requested hostname/port policyをDNS前に実行し、全resolved IPをACLとloopback/private/link-local/metadata guardで確認
-- CONNECT portをallowlistし、200前にupstream TCPを接続
+## 実装で守っていること
 
-### Protocolとresource safety
+<a id="公開とdestination選択"></a>
 
-- authoritativeなHTTP/1 parse/forwardingはHyperが処理。private TUI Raw framerはbounded observerだけでprotocol decisionを行えない。data planeはconflicting framing、oversized header、ambiguous target、unsafe hop-by-hop forwardingを拒否
-- connection、header/body/TUI content、retained TUI row、DNS/connect/idle/interception timeout、leaf cache、audit/UI queue、paused flow、manual editをbounded化
-- streaming signatureはbounded overlapを保持し、preflightはprefix budgetだけ保持
-- Hookはwire byteを出力できずhop-by-hop framingを変更不可。interactive requestはboundedでCLI timeoutはfail-closed。HTTP/1.1 editorはlocal draftを型付き変更へ変換するためだけに`httparse`を使い、routing/start-line fieldを固定し、protected header編集を拒否して、data plane側でlimit再検証とframing再構築を行う
-- Repeat workspaceはlive connectionではなく上限付きtyped draftを保持。各sendはfresh IDを受け取り、destination check、policy、inspection、Hook、authenticated TLS、audit、replay-fact publicationを再実行する。local TUIから生成するrequestではlistener authenticationとrecursive interactive pauseだけをskip
+### 公開範囲と接続先
 
-### Auditとsensitive data
+- 既定の待ち受け先はループバックです。HTTP と SOCKS5 の外部公開には明示的な許可と認証が必要です。固定 TCP の外部公開は拒否します。
+- 設定には `username:password` の SHA-256 だけを保存します。比較は定数時間で行い、一時的にデコードした認証情報をゼロで消去します。転送前にプロキシ認証情報を除き、認証イベントには成否だけを残します。
+- 名前解決前にホスト名とポート、解決後に全 IP アドレスを評価します。ACL に加え、ループバック、プライベート、リンクローカル、メタデータサービスの区分を検査します。
+- CONNECT のポートは許可リストで評価します。200 を返す前に上流の TCP 接続を確立します。
 
-- secret header/query parameterをhash前にredact。default captureはmetadata-only、明示prefix以外のevidenceはhash
-- Audit/UIは別publisher。UI lossはcountし、audit failureは明示policyに従い黙殺しない。CLIはwriterを監視し、eventごとにflushしてwriter failure時にshutdown
-- TUIのlive traffic contentは意図的にunredactedで、bounded process memoryだけに存在する。operatorはterminal accessとscreen recordingを制限する。headless modeはHTTP Raw observerを設置しない
-- record/previous hashで内部改変とreorderを検知。trusted keyをpinしたEd25519 checkpointでchain位置をauthenticate
-- Unixでは新規audit segmentをowner-onlyの`0600`で作成。directory access、storage durability、rotation、exportはoperator control
+<a id="protocolとresource-safety"></a>
 
-### TLS interceptionとservice isolation
+### プロトコルとリソース
 
-- 明示hostname allowlistとCA inputが必須。Unix CA keyはgroup/other permissionを拒否。upstream certificate/name verificationを維持し、SAN付きcertificateとhost+ALPN bounded cacheを使用
-- payload relay前にdownstream-selected ALPNでupstream TLS handshakeを完了。CONNECT後failureはclose+audit
-- systemd unitはcapability drop、privilege escalation拒否、writable path/address family制限、kernel/process/syscall controlを適用
+HTTP の解析は Hyper が担当します。TUI の Raw 表示用の処理は通信の可否を決められません。矛盾するメッセージ境界、過大なヘッダー、曖昧な宛先、不適切な接続用ヘッダーの転送を防ぎます。
 
-## 残るriskとoperator責任
+接続数、ヘッダー、本文の保持量、画面の内容と行数、証明書キャッシュ、監査と画面のキュー、操作待ち、手動の編集には[上限](../../reference/configuration/#limits)があります。名前解決、接続、無通信、操作待ちには期限があります。順次検査では読み取りをまたぐ末尾だけを、転送前検査では設定した先頭部分だけを保持します。
 
-- CA/signing key compromiseは対応trust claimを破壊する。access制限、rotation、managed client限定CA配布が必要
-- HTTP Basic/RFC 1929 credentialはprotected pathだけで安全。Frejaにonline guessing rate limitはなくnetwork controlが必要
-- certificate-pinned applicationはgenerated leafを拒否でき、安全な回避はない
-- DNS answerは変化する。毎回再評価するがresolver compromise/rebindingは環境risk
-- hash chainとsegment内checkpointは未知tail/segment全体の削除を証明できない。key pinと別管理storageへのexportが必要
-- prefix captureはbreach impactを増やす。最小bound、access、retention、deletion policyが必要
-- TUIの`ui_content_bytes`もaudit captureがmetadata-onlyの場合でもlive-memory/shoulder-surfing exposureを増やす
-- TUIを操作できる人は、保持したrequestを編集・repeatし、元source IPをpolicy inputとして維持できる。terminal accessはこれらのaudit対象attemptを生成する権限として扱い、不要なworkspaceは削除する
-- content-encoded representationは自動展開しない。streaming body replacementはencoded messageを拒否し、preflight replacementは古いrepresentation metadataを明示的に除去する
-- built-in admin HTTP metrics endpointはなく、embedderがprocess-local APIをsampleする
+フックは任意の HTTP バイト列を出力できません。HTTP/1.1 の編集では `httparse` で手元の下書きを型付きの変更に変換します。開始行、宛先、保護対象のヘッダーを変更できないようにし、転送側でも上限を確認してメッセージ境界を組み直します。CLI では操作の期限が切れると転送を止めます。
 
-security-sensitive変更ではこのpageと該当境界のtestを更新してください。
+Repeat は上限内の下書きを保持します。送信のたびに ID を新しくし、接続先、ポリシー、検査、フック、上流 TLS の認証、監査、再評価用の記録を改めて処理します。内部からの送信では待ち受け時の認証と再度の一時停止を省きます。
 
-## 開発用browser form origin
+<a id="auditとsensitive-data"></a>
 
-独立originの`/lab`は上限付きの合成field二つだけを受け取り、固定された同一originの
-pathへ送信します。credential、任意送信先、upload、入力・履歴の永続保存、外部assetは
-提供しません。echoとstdoutは意図的にunredactedなので専用browser profileと合成値を
-使います。不正なformへ編集されたbodyやエラー応答も`textContent`とcontrol文字escapeで
-表示します。入力・response・表示上限に加え、CSP、no-store、nosniffを設定します。
-既存JSON routeとterminal logはそれぞれ従来の上限を持ち、productionのsecurity境界では
-ありません。origin到達だけではFreja経由を証明できず、TUIの取引を別途照合します。
-browserのabort・再入力は未到達を証明せず、自動再送を起こしません。
-[labユースケース](../../use-cases/browser-form-lab/)を参照してください。
+### 監査と機密情報
 
-## Liveルール定義
+- ハッシュの計算前に機密ヘッダーや指定したクエリの値を伏せます。監査は既定でメタデータのみで、検出の根拠はハッシュで残します。先頭部分の保存には明示的な設定が必要です。
+- 監査と画面への通知は別経路です。画面の欠落は計数し、監査の受付失敗には設定した方針を適用します。CLI はイベントごとに書き出し、書き込み処理に失敗すると停止します。
+- TUI の通信内容は伏せずにプロセス内のメモリーに保持します。端末の閲覧者と画面録画を制限してください。画面なしで起動すると HTTP の Raw 表示用の処理も動きません。
+- 連番とハッシュの連鎖で記録の変更や並べ替えを検出します。別に保管した信頼できる公開鍵と Ed25519 の署名で記録の位置を確認します。
+- Unix の新規監査ファイルは `0600` です。保存先の権限、耐久性、世代管理、外部保管は運用側で管理します。
 
-ルール確認では内部hostnameやheader照合値がlocal terminalに表示され得ます。
-選択した評価に一致しなかった設定済みACL ruleも含みます。
-定義snapshotはfieldごとの上限とterminal escapingを持ち、audit、serializeした
-UIイベント、通常ログ、外部サービスへ自動送信しません。保持はboundedなUI履歴と
-開いている詳細一件のprocessメモリ内だけです。terminalへのアクセスは機密のpolicy値
-へのアクセスでもあります。未保持・切詰めを明示し、現在の同名ruleで過去の根拠を
-補完しません。
+<a id="tls-interceptionとservice-isolation"></a>
+
+### TLS の復号とサービスの隔離
+
+許可するホスト名と CA の設定が必要です。Unix では所有者以外に権限のある秘密鍵を拒否します。SAN 付きの証明書と、ホスト名と ALPN に対応する上限付きキャッシュを使います。上流の証明書とホスト名を検証し、下流と同じ ALPN で TLS を確立した後に本文を中継します。CONNECT 成功後の失敗は接続を閉じて記録します。
+
+同梱の systemd ユニットはケーパビリティを外して権限昇格を禁じます。書き込み先、アドレスファミリー、カーネルやプロセスへのアクセス、システムコールも制限します。
+
+<a id="残るriskとoperator責任"></a>
+
+## 運用で補う対策
+
+| リスク | 対処 |
+| --- | --- |
+| CA や署名鍵の漏えい | 信頼の前提が崩れるため、アクセス制限と鍵の更新を計画する。CA の配布は管理対象の端末に限定 |
+| HTTP Basic と RFC 1929 の認証情報が平文で流れる | 通信経路を保護し、外部で認証試行の頻度を制限 |
+| 元の証明書を固定するアプリが生成した証明書を拒否する | 復号の対象から外す |
+| DNS の侵害や応答の変化 | 毎回の評価に加え、名前解決の環境自体を保護 |
+| 監査の末尾やファイル全体が消える | 公開鍵を固定し、署名や記録を独立した場所に保管 |
+| 本文や画面からの漏えい | `ui_content_bytes` と記録範囲を絞り、閲覧、保持、削除の方針を決める |
+| TUI から送信できる | 端末へのアクセスには元の送信元 IP を評価に使って再送する権限が伴う。不要な下書きを削除 |
+
+符号化された内容は自動展開しません。順次転送中の本文の置換では符号化済みのメッセージを拒否し、転送前の置換では古い表現に関する情報を除きます。管理用の HTTP メトリクスは公開していません。組み込み先はプロセス内の API から取得できます。
+
+セキュリティに関わる変更ではこのページと該当箇所のテストを更新してください。
+
+<a id="開発用browser-form-origin"></a>
+
+## 実習用のテストサーバー
+
+[ブラウザー実習](../../use-cases/browser-form-lab/)の `/lab` は短い 2 項目だけを同じサーバーに送ります。任意の宛先や認証情報、ファイルを指定する機能、外部素材、履歴の保存はありません。ログと応答は伏せないため専用プロファイルで合成データだけを使います。応答は制御文字を処理し `textContent` で表示します。入力、応答、表示の上限に加えて CSP、no-store、nosniff を設定します。
+
+サーバーへの到着だけでは経路は分かりません。TUI の取引と照合してください。ブラウザーでの中断や入力への復帰は未到達を証明せず、自動再送も起こしません。
+
+<a id="liveルール定義"></a>
+
+## 画面で読めるルール定義
+
+該当しなかった ACL も含め、内部ホスト名やヘッダーの照合値が画面に出ることがあります。定義は項目ごとに上限を設けて制御文字を処理し、画面の履歴と開いている詳細 1 件だけに保持します。監査、シリアライズした画面イベント、通常ログ、外部サービスには出力しません。失われた定義は欠落と表示し、現在の同名ルールで埋め合わせません。

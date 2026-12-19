@@ -1,8 +1,8 @@
 ---
-title: Competitive positioning
-description: The existing proxy ecosystem and the product qualities Freja intentionally emphasizes.
+title: When to use Freja
+description: Decide whether Freja fits a local investigation and find related projects by task.
 publishedAt: 2026-08-31
-updatedAt: 2026-08-31
+updatedAt: 2026-12-20
 tags:
   - project
   - positioning
@@ -10,31 +10,21 @@ sidebar:
   order: 6
 ---
 
-Freja does not compete primarily on protocol breadth or raw proxy performance.
-VEY, Rama, mitmproxy, Hudsucker, and Squid already exist and cover important
-parts of this problem space.
+Suppose a GET returned 200 even though a rule matched and chose to reject it. With Freja you can trace the decision, check whether it was enforced, then try a revised rule against the saved facts. You can do all three on one machine.
 
-- **VEY** is a broad Rust proxy with forward, stream, interception, ACL, and
-  inspection capabilities.
-- **Rama** is a programmable Rust networking framework with proxy and traffic
-  tooling.
-- **mitmproxy** is a mature interactive and scriptable HTTP/TLS inspection
-  proxy.
-- **Hudsucker** is a Rust HTTP/S interception library.
-- **Squid** is a mature forward proxy and a reference point for ordered ACL and
-  adaptation behavior.
+## What you can verify
 
-Rust, ACL support, forward proxying, TLS interception, combined L4/L7 support,
-and performance alone are not unique differentiators for Freja.
+| Question | Where to look |
+| --- | --- |
+| Which rule matched, and why did the request reach the server? | [Diagnostics](/guides/tui-and-hooks/) shows the policy generation, evaluation and enforcement mode for the selected transaction. |
+| Can I test a change to the request? | [Edit and resend](/guides/edit-and-repeat/) with a local server. [Typed hooks](/developer/hooks/) describe permitted changes. The proxy owns HTTP framing. |
+| Can I apply the same rules without a terminal? | Use a [headless profile](/reference/configuration/#example-configurations). The TUI and headless modes share policy evaluation. |
+| What would today's rules do with yesterday's traffic? | [Offline replay](/guides/audit-and-replay/) applies the same evaluator to recorded inputs. Redaction and capture limits determine what can be checked. |
 
-Freja instead emphasizes:
+Audit records are redacted and linked by hashes so later changes can be detected. Check the [threat model](/developer/threat-model/) before deciding what to capture or who can read the records.
 
-- explainable deterministic policy decisions as first-class data;
-- typed hooks that cannot emit arbitrary HTTP wire bytes;
-- shared live, headless, TUI, and offline replay pipelines;
-- privacy-aware, redacted, tamper-evident audit records;
-- local-first operation for controlled and air-gapped environments.
+## Related projects
 
-Keep public claims scoped to implemented and tested behavior. Protocol support
-or benchmark results should never be presented as unique without current,
-reproducible evidence.
+The right comparison depends on the job. **VEY** covers forwarding, stream proxying, ACLs and inspection. **Rama** provides programmable networking tools in Rust. **mitmproxy** supports interactive and scripted HTTP/TLS inspection. **Hudsucker** provides HTTP/S interception as a Rust library. **Squid** is a forward proxy with ordered ACLs and adaptation features.
+
+Rust, forward proxying, ACLs, TLS interception and combined L4/L7 support are shared capabilities across this ecosystem. For performance comparisons, measure the same workload with comparable inspection and logging settings.

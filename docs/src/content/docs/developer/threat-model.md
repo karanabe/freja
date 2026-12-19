@@ -1,8 +1,8 @@
 ---
 title: Threat model
-description: Trusted inputs, attack surfaces, implemented controls, and residual operator risks.
+description: Review trusted inputs, handling of untrusted traffic and remaining responsibilities before deployment.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 tags:
   - security
   - threat-model
@@ -10,6 +10,10 @@ tags:
 sidebar:
   order: 4
 ---
+
+:::caution[Check enforcement before relying on a denial]
+The built-in profile uses Observe. ACLs, address guards, CONNECT port checks and detectors can record a denial while the request still reaches its destination. Select [Enforce](../../guides/policy-and-inspection/) when these checks must block. Authentication, protocol validation and manual rejection remain active in Observe.
+:::
 
 Freja accepts attacker-controlled connections, protocol metadata, DNS answers,
 payload bytes, and replay input. It makes security decisions and may hold a TLS
@@ -19,13 +23,13 @@ is out of scope.
 
 ## Assets and boundaries
 
-Assets include:
+Protect the following assets.
 
-- client/upstream confidentiality and integrity;
-- policy identity and decision trace integrity;
-- service availability and resource budgets;
-- authentication material and intercepted plaintext;
-- audit continuity, captured evidence, and checkpoint signing keys;
+- client/upstream confidentiality and integrity.
+- policy identity and decision trace integrity.
+- service availability and resource budgets.
+- authentication material and intercepted plaintext.
+- audit continuity, captured evidence, and checkpoint signing keys.
 - the TLS interception CA private key.
 
 Untrusted data crosses TCP and SOCKS handshakes, Hyper parsing, DNS, TLS
@@ -37,7 +41,7 @@ serialization, and replay parsing.
 ### Exposure and destination selection
 
 - Listener binds are loopback-only by default. Remote HTTP/SOCKS5 requires
-  explicit opt-in plus authentication; remote static TCP is rejected.
+  explicit opt-in plus authentication. Remote static TCP is rejected.
 - Configuration stores only SHA-256 digests of exact `username:password`
   values. Comparison is constant-time, temporary decoded credentials are
   zeroed, credentials are stripped before forwarding, and audit stores outcomes.
@@ -54,7 +58,7 @@ serialization, and replay parsing.
 - Connection count, header/body/TUI content, retained TUI rows,
   DNS/connect/idle/interception timeout, leaf cache, audit/UI queues, paused
   flows, and manual edits are bounded.
-- Streaming signatures retain bounded overlap; preflight holds only its prefix
+- Streaming signatures retain bounded overlap. Preflight holds only its prefix
   budget.
 - Hooks cannot emit wire bytes or modify hop-by-hop framing. Interactive
   requests are bounded and the CLI uses fail-closed timeout behavior. The

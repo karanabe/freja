@@ -1,62 +1,52 @@
 ---
-title: Web/API契約
-description: local originの5 path、receiptのfield、error、上限、既存JSON/curl互換を確認します。
+title: フォームの送信先と応答
+description: テストサーバーが提供する 5 つのパス、応答の項目、エラー番号、上限を確認します。
 publishedAt: 2026-09-06
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 tags:
   - tui
   - interception
   - testing
 sidebar:
   order: 6
-  label: Web/API契約
+  label: フォームの送信先と応答
 prev:
   link: /ja/use-cases/browser-form-lab/cleanup-and-recovery/
   label: 終了と復旧
 next:
   link: /ja/use-cases/browser-form-lab/
-  label: lab概要へ戻る
+  label: 実習の概要へ戻る
 ---
 
-**このpageを使う場面：** labのrequestやreceiptを解釈したいときに参照します。fixtureの5 path、field、error、既存JSON/curl互換をまとめ、操作手順は追加しません。利用目的は[概要](../)、proxy経由の根拠は[最初のGET](../first-get/)、失敗した試行は[復旧と上限](../cleanup-and-recovery/)へ進みます。loopback開発originの契約です。echoのheader/bodyは非redactになり得るため、synthetic dataだけを使ってください。
-
-[lab概要とpage map](../#page-map)
+[フォーム実習](../#page-map)の結果を読むときに使います。以下は 3001 番のテストサーバーが提供するパスです。8080 番の Freja が通信を中継し、転送の操作は端末で行います。ヘッダーと本文がそのまま返るため、練習用の値だけを使います。
 
 <a id="web-surfaces"></a>
+<a id="追加したweb-surfaceとhttp契約"></a>
+<a id="新しいページassetform-endpoint"></a>
 
-## 追加したWeb surfaceとHTTP契約
+## パスと入力形式
 
-次の5 pathはすべて**port 3001の開発origin**が提供します。port 8080のFreja proxyは、
-他の許可されたHTTP requestと同様に転送します。continue、編集、reject、Repeat、process管理を
-browserから行うcontrol endpointはありません。routerは
-`examples/http-test-server/src/lab.rs`にあり、`src/routes.rs`でmergeします。
-assetは`src/lab/`から埋め込みます。
+| リクエスト | 入力 | 正常時（200） |
+| --- | --- | --- |
+| `GET /lab` | — | `text/html` |
+| `GET /lab/app.js` | — | `text/javascript` |
+| `GET /lab/style.css` | — | `text/css` |
+| `GET /lab/get` | クエリのみ、本文は空 | `application/json` |
+| `POST /lab/post` | フォーム本文のみ、クエリは空 | `application/json` |
 
-### 新しいページ・asset・form endpoint
+入口は末尾にスラッシュのない `/lab` です。埋め込みの 3 ファイルは UTF-8 です。フォームには `case` と `message` が 1 つずつ必要で、URL エンコード後の上限は 2 KiB です。GET に Content-Type は不要です。POST の Content-Type は `application/x-www-form-urlencoded` が必須で、Content-Encoding は指定できません。[項目別の上限](../cleanup-and-recovery/#bounds-and-observation-record)も参照してください。
 
-| Methodとpath | query/body、request Content-Type | origin response | 用途と上限 |
-| --- | --- | --- | --- |
-| `GET /lab` | form入力なし、Content-Type指定不要 | 200 `text/html; charset=utf-8` | browser入口。固定の埋め込みHTML。次の二assetを読む。 |
-| `GET /lab/app.js` | form入力なし、Content-Type指定不要 | 200 `text/javascript; charset=utf-8` | 検証・encoding・上限付きfetch/表示・再入力の固定local script。 |
-| `GET /lab/style.css` | form入力なし、Content-Type指定不要 | 200 `text/css; charset=utf-8` | 固定local layout、明色/暗色style。 |
-| `GET /lab/get` | queryにURL-encodedの`case`と`message`、bodyは空。Content-Type不要 | 正常入力は200のreceipt JSON。エラーは下表。 | GET入力と到達の照合。queryは2 KiB以下、[field/表示上限](../cleanup-and-recovery/#bounds-and-observation-record)も適用。 |
-| `POST /lab/post` | queryは空。bodyにURL-encodedの`case`と`message`。`Content-Type: application/x-www-form-urlencoded`必須 | 正常入力は200のreceipt JSON。エラーは下表。 | POSTのcontinue・編集・Repeat照合。bodyは2 KiB以下、Content-Encodingは受け付けない。 |
+Axum は GET 用のパスに対する HEAD に本文なしで応答します。未対応のメソッドは 405、未知のパスは JSON の 404 です。静的ファイルを含む全処理の前に本文の 1 MiB 制限が適用されます。
 
-pathは完全一致です。入口は`/lab`であり`/lab/`ではありません。AxumのGET登録には
-response bodyのないHEAD fallbackもありますが、ここで説明するform操作はGET/POSTを使います。
-登録pathの非対応methodは405、未知pathは既存JSONの404 fallbackになります。
-既存global 1 MiB body guardはstatic routeを含めlab handlerより前に適用されます。
+応答には `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` と、スクリプト、スタイル、接続を同一オリジンに限る CSP が付きます。画面は制御文字をエスケープし `textContent` で表示します。任意の宛先、アップロード、認証情報、独自のメソッドやヘッダーを指定する欄はありません。実装は `examples/http-test-server/src/lab.rs`、`src/lab/`、`src/routes.rs` にあります。
 
-lab handlerのresponseには`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、
-`Referrer-Policy: no-referrer`と、script/style/接続を同一originへ制限するCSPを付けます。
-ページはresponseを`textContent`とcontrol文字escapeで表示し、echoのmarkupをHTMLとして
-実行しません。フォームに任意送信先、upload、credential、自由なmethod/headerの入力欄はありません。
+<a id="receiptのfieldとエラー"></a>
 
-## receiptのfieldとエラー
+## 受信結果とエラー
 
-GET/POSTのreceiptは`application/json`です。[変更しないPOST](../interventions/#continue-post)の抜粋は次のとおりです。
+[そのまま転送した POST](../interventions/#continue-post) への応答の抜粋です。受信した本文と、読み取ったメッセージの違いを確認できます。
 
-```json
+```json wrap
 {
   "lab": "http11-browser-form",
   "http_version": "HTTP/1.1",
@@ -69,47 +59,35 @@ GET/POSTのreceiptは`application/json`です。[変更しないPOST](../interve
 }
 ```
 
-上は一部fieldを省いた抜粋です。完全なreceiptは次を含みます。
-
-| Field | 意味 |
+| 項目 | 意味 |
 | --- | --- |
-| `lab` | fixture markerの`http11-browser-form`。認証されたproxy経路の証拠ではない。 |
-| `arrival` | originの受信説明。Freja経由は未確認と明記。 |
-| `http_version` | HTTP/1のみのoriginが実際に受信したversion。Frejaのrequest lineと比較する。 |
-| `received.method`, `received.uri` | 実methodと上限付きURI。GET queryを含む。 |
-| `received.headers` | header名から保持した文字列値の配列へのmap。非redact。非text値には`base64:` prefixを付ける。 |
-| `received.body.byte_length`, `.utf8`, `.base64` | 実bodyのbyte数、UTF-8 text（非UTF-8ならnull）、同じbyteのBase64。通常のGETは長さ0と空文字列。 |
-| `headers_omitted`, `uri_omitted` | 該当する表示を省略したらtrue。欠落内容を推定しない。 |
-| `interpretation` | `kind: "fields"`とdecodedの`case`/`message`、または`kind: "unavailable"`と`reason`。不正な編集byteを元browser入力で補完しない。 |
+| `lab`, `arrival` | 実習用の識別子と受信の説明。経路は Freja で確認 |
+| `http_version` | HTTP/1 サーバーが受信したバージョン |
+| `received.method`, `received.uri` | メソッドとクエリを含む URI。長さに上限あり |
+| `received.headers` | 名前ごとの値の配列。テキスト以外の値には `base64:` が付く |
+| `received.body` | `byte_length`、`utf8`（UTF-8 として不正なら null）、`base64`。通常の GET は 0 バイトで空文字列 |
+| `headers_omitted`, `uri_omitted` | 省略した部分があれば true |
+| `interpretation` | 読み取れた場合は `kind: "fields"` と各値。失敗時は `kind: "unavailable"` と理由 |
 
-| origin status | responseと理由 |
+| ステータス | 原因と結果 |
 | --- | --- |
-| 200 | field解釈に成功したreceipt。 |
-| 400 | field欠落・重複・未知名、不正escape/UTF-8/field長、GET body、POST query。解釈unavailableのreceipt。 |
-| 413 | queryが2 KiB超なら上限付きreceiptと解釈unavailable。bodyが2 KiB超または読取失敗なら`{"error":"…"}`のみでreceipt/body fieldなし。global 1 MiB body guard超過はlab routing前に既存エラーを返す。 |
-| 415 | POSTのContent-Type未指定・非対応、またはContent-Encodingあり。実byteと解釈unavailableのreceipt。decodeはUTF-8固定で、Content-Type parameterで別charsetへ切り替わらない。 |
-| 500 | receiptのserializeまたは全体出力失敗。`{"error":"…"}`のみでreceipt fieldなし。 |
+| 200 | 両方の値を読み取れた。 |
+| 400 | 項目の不足、重複、未知の項目、長さ違反、不正なエスケープや UTF-8、GET の本文、POST のクエリ。値の解釈は不可。 |
+| 413 | クエリが 2 KiB を超えると受信結果を一部省略。本文超過や読み取り失敗はエラーのみ。全体の上限で先に拒否される場合もある。 |
+| 415 | POST の Content-Type が未指定または未対応、あるいは Content-Encoding がある。受信したバイト列は表示。文字コードの指定にかかわらず UTF-8 として扱う。 |
+| 500 | 受信結果の JSON 化または出力に失敗。エラーのみ。 |
 
-先にframing/router/proxyで拒否された場合、body形式は異なることがあります。
-Frejaのoperator 403、interactive失敗504、接続失敗502はlab receiptではなく、
-origin到達の証拠にもなりません。`error`だけの応答は`lab` markerを持たないため、
-browserは受信済みと補完せずterminalでの確認を案内します。
+エラーだけの応答（`{"error":"…"}`）には実習用の識別子がありません。プロキシの 403、502、504 やメッセージの形式エラーでは[両方の端末を確認](../cleanup-and-recovery/#failure-and-re-entry)して到着を判断します。
 
-## 既存のJSON・curl surface
+<a id="既存のjsoncurl-surface"></a>
 
-`GET /`はJSONのroute一覧（`service`、`warning`、`endpoints`）を維持し、一覧にlabを加えています。
-`GET /healthz`も[originのready確認](../setup/#origin-readiness)で使った既存health responseです。
-既存`/get`、`/post`、`/put`、`/patch`、`/delete`、`/head`、`/options`、
-`/anything`、`/anything/{*path}`はmethod/URI/header/bodyのecho契約を維持します。
-既存status、redirect、delay、stream、bytes routeも上限を維持します。
-HTMLへ置換せず、lab fieldも要求しません。例えば`/post`は従来どおりJSONを受け取れますが、
-`/lab/post`はlab formが必要です。既存endpoint一覧は`examples/http-test-server/README.md`を参照してください。
+## ほかの JSON API と curl の例
 
-interactive profileをまだ起動していれば、次の任意のcurl確認もrepository rootから使えます。
-追加のpaused requestになるので、一件ずつTerminal Bでcontinueします。
-browserの手順と混同しないよう別caseを使います。
+`GET /` でパス一覧を取得し、`GET /healthz` で起動を確認できます。`/get`、`/post`、`/anything` などは通常のリクエストを受け取れます。たとえば `/post` には JSON を送れますが、`/lab/post` にはフォームが必要です。ステータス、リダイレクト、遅延、ストリーム、バイト列を含む一覧は `examples/http-test-server/README.md` にあります。
 
-```sh
+A と B が起動中なら、次のコマンドを 1 件ずつ実行して B で `c` を押します。[実習の概要へ戻る](../)。
+
+```sh wrap
 curl --noproxy '' --http1.1 --proxy http://127.0.0.1:8080 -i \
   'http://127.0.0.1:3001/lab/get?case=curl-get&message=hello+origin'
 curl --noproxy '' --http1.1 --proxy http://127.0.0.1:8080 -i \

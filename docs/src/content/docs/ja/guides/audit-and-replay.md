@@ -1,21 +1,54 @@
 ---
-title: 監査とoffline replay
-description: redact済み監査証跡を保持し、checkpointへ署名して、candidate policyで再評価します。
+title: 監査記録を別のポリシーで再評価する
+description: 最初の GET が別のルールではどう判定されるか、再送せずに調べます。
 publishedAt: 2026-08-31
-updatedAt: 2026-08-31
+updatedAt: 2026-12-20
 tags:
   - 監査
   - replay
   - integrity
 sidebar:
-  order: 7
+  order: 5
 ---
 
-operational diagnosticsは`tracing`へ、security eventは別のtyped JSONL streamへ出力します。publisherはboundedで、設定したfailure policyに従います。
+TUI の **Repeat** は新しいリクエストを送ります。**`freja replay`** は監査ファイルに残った情報をオフラインで評価します。テストサーバーは終了して構いません。
 
-## 監査pathを選ぶ
+<a id="candidate-policyでreplayする"></a>
 
-```toml
+## 最初の GET に別のルールを当てる
+
+1. [最初の GET](/ja/guides/getting-started/) を通した後、Freja で `2` を押します。**Operational logs** の `audit segment created path=...` にあるファイル名を控え、`Q` で終了して書き込みを完了させます。
+2. リポジトリのルートで、次のファイル名を手元のものに置き換えます。今回の起動で作られたファイルを先頭から丸ごと 1 つ指定します。原本は編集しません。`RUST_LOG=off` で運用ログを抑え、JSON の行だけを取り出します。
+
+```sh wrap
+RUST_LOG=off cargo run -p freja -- replay \
+  --audit ./freja-1797711967118-12-00.jsonl \
+  --config examples/config/tui/freja.rules.toml
+```
+
+3. **コマンドが正常終了したことを確認します。** Freja は 1 行ずつ連番、前の行への参照、ハッシュ、署名があればその内容を検証してから処理します。後の行の異常や必須の署名の欠落で最後に失敗する場合があります。異常終了したら途中までの出力も破棄します。
+4. 元の `transaction_id` と同じ行のうち、`decision.trace.evaluated_stage` が `http-request` のものを探します。以下はその判定の抜粋です。
+
+```json wrap
+{
+  "evaluated_stage": "http-request",
+  "matched_rule": "lab-compound",
+  "final_action": "http-reject",
+  "policy_generation": 101
+}
+```
+
+世代 101 の[サンプルの ACL](/ja/guides/policy-and-inspection/) では、GET、ポート、パスなどの条件が一致して拒否と判定されました。元の通信でサーバーが返した 200 は変わりません。同じ ID のほかの行には前後の段階の評価が出ます。`source_sequence` から元の記録をたどれます。
+
+再評価では形式のバージョン 1 と 2 を扱えます。接続先や HTTP の情報、検出結果、明示的に保存した先頭部分を使います。伏せた値や保存しなかった本文は復元できません。1 行が 16 MiB を超える場合や保存分が候補設定の `limits.body_prefix_bytes` を超える場合は失敗します。
+
+<a id="監査pathを選ぶ"></a>
+
+## 保存先を決める
+
+初期値 `path = "."` では起動ごとに作業ディレクトリにファイルができます。サービスで使う場合は実行ユーザーが書き込める保護されたディレクトリを用意し、既存の設定を変更します。
+
+```toml wrap
 [audit]
 path = "/var/lib/freja"
 channel_capacity = 1024
@@ -24,59 +57,39 @@ redact_query_parameters = ["access_token", "api_key", "password", "secret", "tok
 checkpoint_interval = 1000
 ```
 
-`path`が既存directoryなら、起動ごとに`freja-<unix-ms>-<pid>-<collision>.jsonl`というunique segmentを作ります。file名の場合、そのfileは存在していてはいけません。既存segmentを黙って上書きしません。Unixでは新規segmentをowner-onlyの`0600`で作成します。containing directoryも保護してください。
+既存ディレクトリを指定すると `freja-<unix-ms>-<pid>-<counter>.jsonl` が作られます。ファイル名を指定する場合は未使用の名前が必要です。Unix では作成時の権限は `0600` です。
 
-`fail-closed`はbounded capacityを待ち、consumer closeをenforcement failureとして扱います。`fail-open`は待たずにrejectを報告し、`audit_rejected_events`を増やします。traffic継続が監査完全性より明示的に優先される場合だけfail-openを使います。各event後にprocess bufferをflushし、writer error時にはdegradedなproxyを動かし続けずCLIを停止します。
+- `fail-closed` はキューに空きができるまで待ち、受け手がいなくなると失敗を通知します。
+- `fail-open` は記録を渡せなくても通信を続けられます。欠落の件数は `audit_rejected_events` で確認します。
+- どちらも CLI はイベントごとにバッファーを書き出し、書き込み処理に失敗すると停止します。
 
-## capture policy
+<a id="capture-policy"></a>
 
-defaultはmetadata-onlyです。
+## 本文の保存が必要かを判断する
 
-```toml
-[capture]
-mode = "metadata-only"
-```
+保存したバイト列に検出器を再適用する必要がなければ、`mode = "metadata-only"` のままにします。ハッシュを計算する前に Authorization、Proxy-Authorization、Cookie、Set-Cookie、設定したクエリ項目、再評価用の機密ヘッダーを伏せます。操作中の TUI 表示は別扱いです。
 
-明示的prefix captureはsensitive plaintextを16進で保存します。
+:::caution[先頭部分を保存すると本文が読めます]
+16 進表現から元の値に戻せるため、機密情報も残ります。閲覧者と保存期間を制限します。`max_bytes` は正の値で、`limits.body_prefix_bytes` 以下にします。
+:::
 
-```toml
+```toml wrap
 [capture]
 mode = "prefix"
 max_bytes = 4096
 ```
 
-`max_bytes`は`limits.body_prefix_bytes`以下でなければなりません。Authorization、Proxy-Authorization、Cookie、Set-Cookie、設定済みquery parameter、replay fact内のsecret headerはhash前にredactします。
+<a id="定期checkpointへ署名する"></a>
 
-## 定期checkpointへ署名する
+## チェックポイントに署名する
 
-32-byte Ed25519 seedを作り保護します。
+署名を使う場合は、新しい 32 バイトの Ed25519 シードを 16 進 64 文字で保存し、Freja の実行ユーザーだけが読めるようにします。Unix では `0600` とし、親ディレクトリも保護します。公開鍵は信頼できる別の場所に保管します。`[audit]` に次の項目を重複しないように設定します。
 
-```sh
-install -d -m 0700 /etc/freja
-openssl rand -hex 32 > /etc/freja/audit-ed25519-seed.hex
-chmod 0600 /etc/freja/audit-ed25519-seed.hex
-```
-
-```toml
-[audit]
-path = "/var/lib/freja"
+```toml wrap
 checkpoint_signing_key = "/etc/freja/audit-ed25519-seed.hex"
 checkpoint_interval = 1000
 ```
 
-各checkpointは直前sequenceとrecord hashへ署名します。公開verification keyは別管理場所へ保存してください。checkpoint eventにも含まれますが、authenticity確立にはsegment外でのpinが必要です。
+チェックポイントは直前の連番とハッシュに署名します。再評価時に `--checkpoint-public-key` で別に保管した 64 文字の公開鍵を指定します。その鍵の有効な署名が 1 件以上必要なため、短い記録では失敗する場合があります。
 
-## candidate policyでreplayする
-
-```sh
-freja replay \
-  --audit /var/lib/freja/freja-....jsonl \
-  --config ./candidate.toml \
-  --checkpoint-public-key '<16進64文字>'
-```
-
-replayはsequence continuity、previous-hash link、record hash、checkpoint signature、checkpoint chain位置を先に検証します。audit schema version 1と2を受け付け、非対応versionは明示的に拒否します。新しいsegmentはrepeat provenance eventのためversion 2を使います。keyをpinした場合、そのkeyのcheckpointが最低1件必要です。integrity検証後にだけ、保存されたrequested/resolved/HTTP/finding factを評価し、captured prefix用direction別scannerを再構築します。16 MiBを超えるJSONL行と、candidateの`limits.body_prefix_bytes`を超えるcapture byteはdetector評価前に拒否します。
-
-`--checkpoint-public-key`なしの場合、埋め込みsignatureは内部self-consistencyだけを示します。segment全体を置換できる攻撃者は埋め込み公開keyも置換できます。またhash chainとsegment内checkpointだけでは未知のtail削除を証明できません。truncation耐性が必要ならsegmentまたはcheckpointを別管理storageへexportしてください。
-
-fieldとevent typeは[監査schema](/ja/reference/audit-schema/)を参照してください。
+外部の信頼できる鍵と照合しなければ、ファイル内の署名から分かるのは内部の整合性までです。末尾が削除されても残った記録だけでは分かりません。チェックポイントかファイルを別の場所にも保管します。[監査記録の項目とイベント](/ja/reference/audit-schema/)も参照してください。

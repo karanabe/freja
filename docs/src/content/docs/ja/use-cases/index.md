@@ -1,8 +1,8 @@
 ---
 title: ユースケース
-description: 具体的な目的から、使い方と観測した証拠へ進む実用シナリオです。
+description: 手元の HTTP 通信で確かめたいことから、実習を選べます。
 publishedAt: 2026-09-06
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 tags:
   - testing
 sidebar:
@@ -12,23 +12,21 @@ prev:
   label: ドキュメントホーム
 next:
   link: /ja/use-cases/browser-form-lab/
-  label: HTTP/1.1 browserフォームlab
+  label: ブラウザーのフォーム実習
 ---
 
-ユースケースは「何を確かめたいか」から出発し、必要な準備、操作、期待する表示、
-そこから判断できることまでを一通り辿る実用シナリオです。このpageで目的を選び、
-対象の概要から始めてください。各シナリオが前提と確認済み・未観察の範囲を説明します。
+<a id="現在利用できるユースケース"></a>
 
-| 読みたいこと | 使うsection |
+## ブラウザーから送る
+
+[ブラウザーのフォーム実習](./browser-form-lab/)では、短いメッセージを送信して、入力した内容と実際にサーバーへ届いた内容を比べます。実習用のブラウザープロファイル、同梱サーバー、Freja の端末を使います。
+
+| 確かめたいこと | 読むページ |
 | --- | --- |
-| 具体的な目的を最初から最後まで確かめたい | **ユースケース** — 準備、操作、証拠の照合、復帰と終了。 |
-| 機能や設定の一般的な操作を知りたい | **ガイド** — [起動](../guides/getting-started/)、[TUIとHook](../guides/tui-and-hooks/)など、シナリオをまたいで使う操作。 |
-| optionやschemaの完全な契約を引きたい | **リファレンス** — [CLI](../reference/cli/)、[設定](../reference/configuration/)などの定義。 |
+| Freja を経由したか | [準備](./browser-form-lab/setup/) → [最初の GET](./browser-form-lab/first-get/) |
+| 編集、拒否、再送で何が変わるか | [POST の実習](./browser-form-lab/interventions/) |
+| 時間切れからの復帰や専用プロファイルの削除 | [終了と復旧](./browser-form-lab/cleanup-and-recovery/) |
 
-## 現在利用できるユースケース
+## curl で試す
 
-| 目的 | 入口と終わったときの状態 |
-| --- | --- |
-| browserから送ったHTTP/1.1をFrejaで観測・介入し、origin到達と照合する | [HTTP/1.1 browserフォームlab](./browser-form-lab/) — localなsynthetic GET/POST、continue・編集・reject・Repeatを辿り、直通のecho成功とproxy経由の証拠を区別する。 |
-
-次は上のlab概要でpage mapと安全境界を確認し、準備からGET一往復へ進みます。
+端末だけで完結する[最初のリクエスト](../guides/getting-started/)から、[POST の本文を比較する](../guides/edit-and-repeat/)手順や[ルールを試す](../guides/policy-and-inspection/)手順へ進めます。

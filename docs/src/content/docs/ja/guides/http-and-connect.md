@@ -1,103 +1,93 @@
 ---
-title: HTTP forwardingとCONNECT
-description: HTTP/1.1 explicit forward proxy、CONNECT tunnel、proxy認証を運用します。
+title: HTTP 転送と CONNECT
+description: プロキシが受け取った行とサーバーに届いた行を比べ、HTTPS で見える範囲を確認します。
 publishedAt: 2026-08-31
-updatedAt: 2026-08-31
+updatedAt: 2026-12-20
 tags:
   - HTTP
   - CONNECT
   - 認証
 sidebar:
-  order: 2
+  order: 6
 ---
 
-FrejaはHTTP/1.1 explicit proxy requestを受け付けます。plain HTTPはabsolute URIを使い、HTTPS clientは通常CONNECT authority-formを送信してから、作成されたtunnel内でTLSを確立します。
+クライアント側で Freja をプロキシに指定します。[テストサーバーと組み込み設定で起動した Freja](/ja/guides/getting-started/) を使います。
 
-## loopback listenerを設定する
+<a id="loopback-listenerを設定する"></a>
 
-```toml
+## 接続するポートを決める
+
+組み込みの待ち受け設定は次の TOML と同じです。HTTP も HTTPS もクライアントからは `8080` に接続します。`connect_ports` は CONNECT の接続先に許すポートです。リスト外のポートを遮断するには Enforce を選びます。
+
+```toml wrap
 [[listeners]]
 kind = "http-forward"
 bind = "127.0.0.1:8080"
 connect_ports = [443]
 ```
 
-curlでは次のように使います。
-
-```sh
-curl --proxy http://127.0.0.1:8080 http://example.com/path?q=value
-curl --proxy http://127.0.0.1:8080 https://example.com/
-```
-
-proxy環境変数を扱うapplicationでは次も利用できます。
-
-```sh
-export HTTP_PROXY=http://127.0.0.1:8080
-export HTTPS_PROXY=http://127.0.0.1:8080
-```
-
-これらはFrejaの設定ではなくapplication側の慣習なので、各applicationのproxyと`NO_PROXY`の挙動を確認してください。
-
 ## リクエスト処理
 
-plain HTTPに対してFrejaは次を行います。
+```sh wrap
+curl --noproxy "" --proxy http://127.0.0.1:8080 -i \
+  'http://127.0.0.1:3001/get?commit=a02a8279fa'
+```
 
-1. 手書きparserではなくHyperでrequestをparseする
-2. absolute request targetから接続先を導出し、`Host`を再生成する
-3. framingを検証し、proxy credentialとhop-by-hop headerを除去する
-4. request target policy、DNS解決、すべての解決済みIPのpolicyを順に評価する
-5. HTTP method、path、header ruleを評価する
-6. 設定された検査を適用しながらrequest/responseをstreamする
+Freja で `c` を押し、**Request** の先頭行とサーバーのログを比べます。
 
-不正なtarget、競合する`Transfer-Encoding`と`Content-Length`、上限を超えるheaderは転送せず拒否します。
+```text wrap
+curl -> Freja
+GET http://127.0.0.1:3001/get?commit=a02a8279fa HTTP/1.1
 
-CONNECTでは、listenerのport allowlistとdestination policyを確認し、upstream TCP接続が成功した後にだけ成功応答を返します。200応答後はtunnelなので、commit済みbyte streamへ後からHTTP block pageを安全に挿入することはできません。
+Freja -> server
+GET /get?commit=a02a8279fa HTTP/1.1
+Host: 127.0.0.1:3001
+```
 
-## responseの意味
+Hyper が HTTP/1.1 を解析します。Freja は絶対 URL から宛先を決め、サーバーに渡すパスと `Host` を組み立て、プロキシの認証情報や接続ごとのヘッダーを取り除きます。曖昧な宛先、不正なポート、大きすぎるヘッダー、`Transfer-Encoding` と `Content-Length` の競合は拒否します。
 
-| status | 意味 |
-| --- | --- |
-| `403 Forbidden` | policy、destination保護、preflight検査のいずれかが拒否 |
-| `407 Proxy Authentication Required` | credentialがない、または不正 |
-| `502 Bad Gateway` | upstream接続またはprotocol処理に失敗 |
-| `504 Gateway Timeout` | 設定されたupstream処理がtimeout |
+ポリシーは名前解決前の要求先、解決後の全アドレス、HTTP のメソッド、パス、ヘッダーを調べます。本文は検査やフックで一時保持が必要な範囲を除き、順次転送します。
 
-policy responseの一致ruleとgenerationは監査traceで確認できます。
+### HTTPS の場合
+
+HTTPS の URL を開くと、多くのクライアントは最初にトンネルを要求します。図のホスト名は例です。
+
+```text wrap
+client -> Freja   CONNECT api.example.test:443 HTTP/1.1
+          Freja  -> upstream TCP connection
+client <- Freja   200
+client <========== encrypted TLS ==========> server
+```
+
+Freja はポートと接続先を確認し、上流への TCP 接続を確立してから 200 を返します。ここでの 200 はトンネルが開いたことを示します。以後の失敗時はトンネルを閉じて監査に残します。途中から拒否ページは挿入できません。[TLS の復号](/ja/guides/tls-interception/)を設定しなければ、中の URL や応答は暗号化されたままです。
+
+他のアプリケーションでは `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` の扱いを個別に確認します。curl の `--proxy` ならシェル全体の設定を変えずに試せます。
+
+<a id="responseの意味"></a>
+
+## 応答を読み分ける
+
+403 はポリシーや手動の拒否、407 はプロキシ認証、502 は接続先との通信失敗、504 は時間切れを調べます。[ステータス別の確認方法](/ja/troubleshooting/common-issues/#httpが403407502504を返す)でサーバー自身のエラーと区別します。
 
 ## 認証付きでのみ外部公開する
 
-非loopback HTTP listenerには、明示的なsafety opt-inとcredential digestの両方が必要です。
+:::danger
+HTTPS の宛先でも、クライアントとプロキシの間で HTTP Basic の認証情報は暗号化されません。通信経路を保護し、強い認証情報を用意します。Freja は認証の試行回数を制限しないため、外部で制限します。
+:::
 
-```toml
-[safety]
-allow_non_loopback = true
+まずループバックで認証を試します。HTTP の待ち受け設定の直後にこのテーブルを追加し、仮の値を次の Bash の例で得る 16 進 64 文字に置き換えます。
 
-[[listeners]]
-kind = "http-forward"
-bind = "0.0.0.0:8080"
-connect_ports = [443]
-
+```toml wrap
 [listeners.authentication]
 realm = "Freja"
-credential_sha256 = "<16進64文字>"
+credential_sha256 = "<64 hex characters>"
 ```
 
-digestは正確な`username:password` byte列のSHA-256です。cleartextをTOMLに書かずに生成します。
-
-```sh
-read -rsp 'username:password: ' FREJA_CREDENTIAL; echo
+```bash wrap
+read -rsp 'username:password: ' FREJA_CREDENTIAL
+echo
 printf '%s' "$FREJA_CREDENTIAL" | sha256sum
 unset FREJA_CREDENTIAL
 ```
 
-clientから認証します。
-
-```sh
-curl --proxy http://127.0.0.1:8080 --proxy-user 'username:password' http://example.com/
-```
-
-:::danger
-HTTP Basic proxy認証自体は暗号化されません。保護されたnetwork path、強いcredential、外部rate limitを使用してください。Frejaはonline guessing対策を提供しません。
-:::
-
-管理対象clientのtunnel plaintextをFrejaに見せる必要がある場合だけ、[TLS interception](/ja/guides/tls-interception/)を使用します。通常のCONNECTがより安全なdefaultです。
+改行を含めずに `username:password` をハッシュ化します。再起動後、認証情報なしで同じ GET を送り、407 を確認します。次に `--proxy-user username` の username を実際の名前に替えて追加し、curl の入力欄でパスワードを渡します。外部公開には `[safety]` の `allow_non_loopback = true` も必要です。待ち受け先を変える前に[接続先の保護](/ja/reference/configuration/#safety)を確認します。

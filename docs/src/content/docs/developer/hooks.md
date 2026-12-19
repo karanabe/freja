@@ -1,8 +1,8 @@
 ---
 title: Typed hook design
-description: Hook stages, mutation contracts, interactive flow state, and extension rules.
+description: Choose a hook stage and follow a paused request through validation, expiry or Repeat.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-15
+updatedAt: 2026-12-20
 tags:
   - hooks
   - architecture
@@ -11,9 +11,7 @@ sidebar:
   order: 3
 ---
 
-Hooks remain in `freja-policy::hook` while the API stabilizes. The application
-default uses the bounded interactive broker; the headless profile disables
-hooks. There is no native dynamic-library loading path.
+For keyboard controls, see [editing and resending a POST](/guides/edit-and-repeat/). For embedded applications, use `freja-policy::hook`. The built-in profile waits for an interactive decision. The headless example disables hooks.
 
 ## Stage contracts
 
@@ -83,6 +81,8 @@ CancelModification. `ModifyRequest` combines a `HeadMutationPlan` and
 `BodyMutationPlan` so the TUI can submit one atomic edit; granular variants
 remain available to embedders.
 
+### Editor identity and expiry
+
 The active editor owns both its draft and an `EditorTarget` containing the
 original `TransactionId`. New arrivals may move the traffic selection, but
 submitting the draft addresses only that transaction. If it expired, submission
@@ -99,6 +99,8 @@ deferred. The TUI parses an HTTP/1.1 text draft into typed header/body changes;
 it does not emit wire bytes. Manual HTTP edits are bounded and audited by action without content.
 Reject is legal only before protocol commitment; after CONNECT commitment the
 system cannot synthesize another HTTP response.
+
+### Repeat state
 
 An HTTP/1.1 snapshot moved to a repeat workspace is no longer tied to the live
 flow. The original receives `Continue`, while each later send uses the typed

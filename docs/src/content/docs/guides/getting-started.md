@@ -1,8 +1,8 @@
 ---
-title: Getting started
-description: Build Freja, validate a safe local configuration, and proxy your first request.
+title: Your first HTTP request
+description: Pause a local GET, forward it with one key and check what the server received.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-12-20
 tags:
   - installation
   - quick-start
@@ -11,111 +11,92 @@ sidebar:
   order: 1
 ---
 
-This guide builds Freja from source and starts its built-in loopback-only HTTP
-forward proxy. No command or configuration file is required for this local
-interactive path.
-
-## Prerequisites
-
-- Rust 1.98 or newer with Cargo;
-- a C toolchain and CMake when building the optional Pingora compatibility
-  feature or running the all-feature development gates;
-- curl for the request examples;
-- Linux or another Unix-like system for signal and service examples.
-
-## Build the CLI
-
-From the repository root:
-
-```sh title="Terminal"
-cargo build --release -p freja
-./target/release/freja --version
-./target/release/freja --help
+```text
+C  curl -> B  Freja -> A  server
+              :8080       :3001
 ```
 
-The 0.3.0 source tree reports `freja 0.3.0`. All seven workspace crates use
-that coordinated version.
+You’ll start the server first, then Freja, then curl. All three run on the same machine. Once the builds finish, this exercise needs no external service.
 
-Keep the binary and configuration under your normal software supply-chain
-controls.
+<a id="prerequisites"></a>
 
-## Review the built-in defaults
+## Prepare three terminals
 
-Commandless startup uses these choices:
+Use Rust 1.98 or newer with Cargo, curl and a terminal at least 80 columns by 24 rows for Freja. Leave ports 3001 and 8080 free. If you need the source, run this once in a directory without a `freja` folder.
 
-- one HTTP forward listener binds to `127.0.0.1:8080`;
-- the TUI presents bounded live traffic snapshots;
-- observe-only enforcement records ACL, destination-guard, inspection, and
-  CONNECT-port deny or detour decisions without executing them;
-- interactive hooks pause bounded HTTP requests for continue, reject, or edit;
-- payload audit capture and TLS interception remain disabled;
-- audit is written to a unique local `freja-<timestamp>-<pid>-<counter>.jsonl`
-  segment on every run;
-- loopback, private, link-local, and metadata destinations are configured as
-  protected, and the CONNECT policy contains only port 443; these policy
-  denials require enforce mode to block traffic.
-
-## Validate before binding
-
-With no path, `check-config` validates the same built-in configuration without
-opening a socket:
-
-```sh title="Terminal"
-./target/release/freja check-config
+```sh wrap
+git clone https://github.com/karanabe/freja.git
+cd freja
 ```
 
-Expected output includes the number of listeners and the non-zero policy
-generation:
+Open **A**, **B** and **C** at the root of that checkout. Keep A and B visible. Use test data only. The server log and Freja’s terminal interface (TUI) show headers and bodies in clear text.
+
+## A · Start the test server
+
+```sh wrap
+cargo run --manifest-path examples/http-test-server/Cargo.toml
+```
+
+Wait for `freja HTTP test server listening on http://127.0.0.1:3001`. Leave it running. The server echoes incoming requests so you can check exactly what arrived.
+
+<a id="build-the-cli"></a>
+<a id="validate-before-binding"></a>
+
+## B · Open Freja
+
+```sh wrap
+cargo run -p freja -- check-config
+cargo run -p freja
+```
+
+The first command checks the built-in settings without opening a port. Look for `configuration valid: 1 listener(s), policy generation 1`. The second opens **Flows [1 Traffic]**. An empty list is normal until a client uses the proxy.
+
+If you have the CLI installed, `freja check-config` and `freja` do the same thing. To keep a release binary from this checkout use `cargo build --release -p freja`, then `./target/release/freja --version`.
+
+<a id="run-and-send-a-request"></a>
+
+## C · Send a GET and switch back to B
+
+Read the next step before sending. **You have 30 seconds to press `c` in B.** Curl waits while the request is paused. The empty `--noproxy` value makes curl use Freja even if your environment excludes loopback addresses.
+
+```sh wrap
+curl --noproxy "" --proxy http://127.0.0.1:8080 -i \
+  'http://127.0.0.1:3001/get?commit=a02a8279fa'
+```
+
+The value `a02a8279fa` identifies a [ChronoGit commit](https://github.com/karanabe/chronogit/commit/a02a8279fad8697b9a0ba866afbb51ea4beb5d03). It serves as a label here. Only the local server receives the request.
+
+## B · Forward the selected row
 
 ```text
-configuration valid: 1 listener(s), policy generation 1
++ Flows [1 Traffic] ----------------+
+| > HTTP paused <ID> GET .../get?...|
++ Request --------+ Response -------+
+| GET .../get?... | No content      |
+| host: 127.0...  | observed        |
++-----------------+-----------------+
 ```
 
-Unknown top-level or strict-section keys, zero limits, unsafe listener exposure,
-invalid policies, and incomplete TLS interception settings make this command
-fail.
+The sketch shortens the address and transaction ID. Press `1` to focus **Flows**, then use `j`/`k` or the arrow keys if needed. Check that `>` points to the paused GET with your label. **Press lowercase `c` once.**
 
-## Run and send a request
+| Where to look | What changes |
+| --- | --- |
+| B · Freja | The right pane shows `HTTP/1.1 200 OK` for the same ID. The flow can now say `closed`. |
+| A · Server | The log shows `[received] GET /get?commit=a02a8279fa`. |
+| C · curl | The JSON includes `"uri":"/get?commit=a02a8279fa"`. |
 
-```sh title="Terminal 1"
-RUST_LOG=freja=info ./target/release/freja
-```
+Got a response with no paused row? Check `--noproxy ""` and the port numbers. If the pause expired, run the GET again. [Diagnose a missing request](/troubleshooting/common-issues/#no-traffic).
 
-In a second terminal:
+<a id="review-the-built-in-defaults"></a>
 
-```sh title="Terminal 2"
-curl --proxy http://127.0.0.1:8080 http://example.com/
-curl --proxy http://127.0.0.1:8080 https://example.com/
-```
+## Why does Diagnostics say HttpReject?
 
-The first request uses HTTP absolute-form forwarding. The second establishes a
-CONNECT tunnel and leaves TLS end-to-end between curl and the destination
-because tunnel mode is the default. Each request waits for a TUI decision;
-press `c` to continue unchanged, `r` to reject, or `e`/`i` to edit a supported
-HTTP/1.1 request. Shift+`R` continues the original unchanged and retains an
-editable copy on the bounded Repeat page.
+Press `2`. The built-in policy marks loopback destinations for rejection. In **Observe** mode Freja records that decision and lets the request proceed. The interactive prompt is a separate choice. To see the difference, press `1`, run the same curl command again and press lowercase `r`. Curl gets `403 Forbidden` and `rejected by operator`. A receives no second GET.
 
-Stop Freja with Ctrl+C. SIGINT and SIGTERM stop new accepts, signal active
-relays, flush the audit writer, and restore the TUI when enabled.
-
-## Customize with a configuration file
-
-Copy a complete example instead of editing the repository copy:
-
-```sh title="Terminal"
-cp examples/config/tui/freja.toml ./freja.toml
-./target/release/freja check-config --config ./freja.toml
-./target/release/freja run --config ./freja.toml
-```
-
-The TUI example adds SOCKS5 and static TCP listeners. Headless and focused
-enforcement profiles also live under `examples/config/`. These local-test
-profiles allow loopback destinations; remove that opt-in unless a deployment
-must reach local services.
+<a id="customize-with-a-configuration-file"></a>
 
 ## Next steps
 
-- Configure [HTTP and CONNECT proxying](/guides/http-and-connect/).
-- Add [policy and inspection rules](/guides/policy-and-inspection/).
-- Learn what is persisted in [audit and replay](/guides/audit-and-replay/).
-- Read the complete [configuration reference](/reference/configuration/).
+- Keep A and B running to [read the decision in Diagnostics](/guides/tui-and-hooks/) or [edit and resend a POST](/guides/edit-and-repeat/).
+- To finish, press `Q` in B and Ctrl+C in A. Freja leaves a `freja-*.jsonl` audit file in B’s working directory. Keep it for [offline replay](/guides/audit-and-replay/). The default records metadata and leaves TLS encrypted.
+- For a different setup, stop B before [choosing a configuration](/reference/configuration/#example-configurations). Run `cargo run -p freja -- run -c examples/config/headless/freja.toml` to enforce policy without prompts. The examples share ports and allow local destinations for testing.

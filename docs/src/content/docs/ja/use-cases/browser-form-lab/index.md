@@ -1,8 +1,8 @@
 ---
-title: HTTP/1.1 browserフォームlab
-description: local HTTP/1.1フォームlabの目的とpage map、証拠から判断できる範囲を確認します。
+title: ブラウザーのフォーム実習
+description: 手元のフォームから HTTP/1.1 で送信し、通信の経路と届いたメッセージを確認します。
 publishedAt: 2026-09-06
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 tags:
   - tui
   - interception
@@ -15,53 +15,43 @@ prev:
   label: ユースケース
 next:
   link: /ja/use-cases/browser-form-lab/setup/
-  label: labの準備
+  label: 実習の準備
 ---
 
-`examples/http-test-server`は`http://127.0.0.1:3001/lab`にbrowserフォームを提供します。
-これは**local development origin fixture**であり、Frejaのcontrol planeではありません。
-ページは小さいfield二つを同じoriginへ送り、operatorの判断は既存のFreja TUIで行います。
-まず[準備](./setup/)と[最初のGET](./first-get/)で一件をFreja経由で通し、その後POST・編集・reject・Repeatへ進みます。
-[Web/API reference](./http-contract/#web-surfaces)と[失敗からの復帰](./cleanup-and-recovery/#failure-and-re-entry)は別pageで参照できます。
+<a id="このlabで確かめること"></a>
 
-**synthetic dataだけを使ってください。** origin stdout、echo、live TUIには
-Authorization/Cookieを含むheader、query、bodyが非redactで表示され得ます。
-audit redactionとは別の境界です。echo成功だけではproxy経由を証明できません。
+## 送った内容と届いた内容を比べる
 
-## このlabで確かめること
+ブラウザーから `before` と送り、Freja で `after` に書き換えると、両方の値を 1 つの画面で確認できます。まずは編集せずに GET を 1 件通します。[準備を始める](./setup/)。
 
-短いGET queryとPOST form bodyを送り、continue前後、許可された編集後、reject、
-Repeatによる別送信を比較します。method・target・Host・framingは編集しません。
-HTTP/1.1のlocal fixtureを使い、TLS/CA設定や任意の外部送信先は扱いません。
+```text wrap
+Browser              Freja :8080          Server :3001
+   | POST before  ------> |                     |
+   |                     | edit, send after --> |
+   | <-------------------- response: after ---- |
+```
 
-## 証拠の読み方
+同梱の `examples/http-test-server` が `/lab` を表示し、同じサーバーで 2 項目を受け取ります。転送の操作はすべて Freja の端末で行います。TLS 設定は不要です。監査で伏せる情報も、サーバーのログ、応答、TUI ではヘッダー、Cookie、クエリ、本文にそのまま出るので、**練習用の値だけ**を使います。
 
-browserのPrepared encodingは送信予定、Last submitted bytesはFrejaの編集前の送信値です。
-Latest responseはoriginが受け取ったbyteとその解釈を示します。FrejaのTransactionIdは
-browserへ渡されないため、TUIの同じrequestとorigin stdoutを照合して初めて経路を確認できます。
-TCP接続だけではHTTP request到達とは言えず、待機やlog欠落だけではrejectを証明できません。
-Repeatの追加到達と新IDは元の送信とは別に確認します。
+<a id="page-map"></a>
 
-## Page map
+## 実習の進め方
 
-最短の成功経路は**準備 → 最初のGET**です。続ける場合はPOSTと介入操作へ進み、
-終える場合はいつでも後片付けを使います。目的からpageを選んでください。
+1. [ブラウザーと 2 つのプロセスを準備する](./setup/)。ページ本体、スクリプト、スタイルシートの通信を通します。
+2. [最初の GET を送る](./first-get/)。ブラウザー、プロキシ、サーバーで同じ通信を確認します。ここで終了しても構いません。
+3. [POST、編集、拒否、再送を試す](./interventions/)。直接接続との違いも確認します。
+4. [後片付けをする](./cleanup-and-recovery/#cleanup)。困ったときは[復旧手順](./cleanup-and-recovery/#failure-and-re-entry)や[サーバーの応答仕様](./http-contract/#web-surfaces)を確認します。
 
-| page | 前提・このpageで終えること | 次の行き先 |
-| --- | --- | --- |
-| **この概要** | 目的と証拠の境界を確認する。 | [準備](./setup/) |
-| [labの準備](./setup/) | 道具・origin・Freja・ChromiumかFirefox一つを用意し、入口pauseを扱う。 | [最初のGET](./first-get/) |
-| [最初のGET](./first-get/) | 起動済みのlabで、TUI図とbrowser画像を見ながら四つの表示を照合する。 | [POSTと介入操作](./interventions/)または[終了](./cleanup-and-recovery/#cleanup) |
-| [POSTと介入操作](./interventions/) | GET成功後、POST・編集・reject・Repeat・直通対照を確認する。 | [終了と復旧](./cleanup-and-recovery/) |
-| [終了と復旧](./cleanup-and-recovery/) | 自分のprocess/profile/auditを片付ける。失敗、上限、観察記録も参照できる。 | [Web/API契約](./http-contract/) |
-| [Web/API契約](./http-contract/) | lab固有の5 path、receipt、error、既存JSON/curlを必要時に引く。 | [page mapへ戻る](#page-map) |
+<a id="証拠の読み方"></a>
 
-一般的なキー操作は[ガイド](../../guides/tui-and-hooks/)、設定全体の契約は
-[リファレンス](../../reference/configuration/)にあります。
+## 画面の読み方
+
+- **Prepared encoding** — 今送るとどのような値になるか。
+- **Last submitted bytes** — ブラウザーが送信した時点の値。Freja で編集してもここは変わりません。
+- **Latest response** — 返ってきた応答。サーバーが値を読み取れた場合はその内容も出ます。
+
+直接接続でも応答は返ります。Freja の取引とサーバーのログを照合してください。待ち状態やログの欠落だけでは拒否されたかは分かりません。
 
 ## 確認範囲
 
-local自動検証と、実TUIの限定確認・送信前の実browser画像があります。
-Firefox/macOS実機とmaintainerによる一連のbrowser＋TUI通し操作は**未観察**です。
-tests成功や画像だけを、その利用結果の代わりにはしません。
-[観察記録](./cleanup-and-recovery/#bounds-and-observation-record)を残して確認してください。
+自動テスト、端末での一部の確認、ブラウザーの画像があります。Firefox と macOS の実機確認、保守担当者によるブラウザーと TUI の一連の手動操作は未確認です。[確認結果の記録方法](./cleanup-and-recovery/#bounds-and-observation-record)を参照してください。

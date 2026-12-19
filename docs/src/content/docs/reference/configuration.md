@@ -1,8 +1,8 @@
 ---
 title: Configuration reference
-description: Complete TOML reference for Freja runtime, safety, limits, listeners, policy, inspection, TLS, audit, and capture.
+description: Pick a working TOML example or look up listener settings, defaults, limits and reload requirements.
 publishedAt: 2026-08-31
-updatedAt: 2026-09-03
+updatedAt: 2026-12-20
 tags:
   - configuration
   - reference
@@ -11,65 +11,94 @@ sidebar:
   order: 2
 ---
 
-Freja reads one TOML file. Unknown top-level and strict-section fields are
-rejected. Omitted sections use documented defaults, but at least one listener is
-required. Commandless `freja` (or `freja run` without `--config`) instead
-creates a loopback-only HTTP listener at the CLI composition root and passes it
-through the same compiler. Validate a file with:
-
-```sh
-freja check-config --config freja.toml
-```
+With no path, `freja` supplies a loopback HTTP listener. With `-c` it uses one complete TOML file. Include at least one `[[listeners]]` table. Omitted sections take their defaults. Unknown keys at the top level or in strict sections fail validation.
 
 ## Example configurations
 
-The repository ships four standalone local-test profiles:
+Choose one file under `examples/config/`. All five bind HTTP on 8080 and permit loopback destinations for the test server. Run one at a time. Remove the loopback exception before deployment unless needed.
 
-| Path | Runtime combination |
-| --- | --- |
-| `examples/config/headless/freja.toml` | Headless, enforce, disabled hooks, streaming inspection |
-| `examples/config/headless/freja.enforce.toml` | Headless, enforce, preflight deny marker |
-| `examples/config/tui/freja.toml` | Multi-listener TUI, enforce, interactive request decisions |
-| `examples/config/tui/freja.interactive.toml` | Focused HTTP-only interactive profile with smaller bounds |
+| File | When to use it | Policy | Pause |
+| --- | --- | --- | --- |
+| `tui/freja.interactive.toml` | [Browser form lab](/use-cases/browser-form-lab/), HTTP only | Enforce | Yes |
+| `tui/freja.rules.toml` | [Inspect ACLs](/guides/policy-and-inspection/), eight rows | Observe | No |
+| `tui/freja.toml` | HTTP + SOCKS5 + TCP | Enforce | HTTP only |
+| `headless/freja.enforce.toml` | Block `freja-deny` in POST bodies | Enforce | No |
+| `headless/freja.toml` | HTTP + SOCKS5 + TCP | Enforce | No |
 
-Pass a path directly to either CLI command, for example:
-
-```sh
-cargo run -p freja -- check-config --config examples/config/tui/freja.toml
-cargo run -p freja -- run --config examples/config/tui/freja.toml
+```sh wrap
+cargo run -p freja -- check-config -c examples/config/tui/freja.toml
+cargo run -p freja -- run -c examples/config/tui/freja.toml
 ```
 
-The profiles reuse the same loopback ports and are intended to run one at a
-time. They allow loopback destinations for the bundled HTTP test origin; review
-that weaker destination guard before adapting one for deployment. See
-`examples/config/README.md` for the profile-specific checks.
+The examples below show individual sections. Choose one variant for each table. Only arrays of tables such as `[[listeners]]` can repeat.
 
 ## Runtime
 
-```toml
+```toml wrap
 [runtime]
 ui = "tui"
 enforcement = "observe"
 hooks = "interactive"
 ```
 
-| Key | Values | Default | Notes |
-| --- | --- | --- | --- |
-| `ui` | `headless`, `tui` | `tui` | Presentation only |
-| `enforcement` | `observe`, `enforce` | `observe` | Whether deny decisions execute |
-| `hooks` | `disabled`, `automatic`, `interactive` | `interactive` | Interactive requires TUI |
+| Key | Default | Choices |
+| --- | --- | --- |
+| `ui` | `tui` | Terminal display or `headless` |
+| `enforcement` | `observe` | Record denials and detours. `enforce` applies them. |
+| `hooks` | `interactive` | Ask in the TUI, run registered hooks with `automatic`, or use `disabled`. |
 
-Omitting `[runtime]` selects that local interactive profile. The choices remain
-independent: TUI does not itself imply enforcement. Observe mode records deny
-and detour decisions while allowing traffic to continue and does not disable
-capture or audit. Interactive hooks require TUI because the decision responder
-lives there, and an operator rejection remains effective in observe mode. The
-standard headless profile explicitly selects `headless`, `enforce`, and
-`disabled`; select `enforce` whenever policy actions must execute.
+`interactive` requires `ui = "tui"`. Manual rejection applies even in Observe. For unattended enforcement, set all three values to `headless`, `enforce` and `disabled` respectively.
+
+## Listeners
+
+Use a numeric bind address such as `127.0.0.1:8080` or `[::1]:8080`. Authentication tables belong to the listener immediately above them. Replace credential placeholders with the [digest of the exact username and password](/guides/http-and-connect/#expose-a-listener-only-with-authentication).
+
+### HTTP forward proxy
+
+```toml wrap
+[[listeners]]
+kind = "http-forward"
+bind = "127.0.0.1:8080"
+connect_ports = [443]
+```
+
+`connect_ports` defaults to `[443]` and cannot be empty. Authentication is required off loopback and optional on loopback. `realm` defaults to `Freja` and requires nonempty visible ASCII without quotes or backslashes.
+
+```toml wrap
+[listeners.authentication]
+realm = "Freja"
+credential_sha256 = "<64 hex characters>"
+```
+
+### Static TCP
+
+```toml wrap
+[[listeners]]
+kind = "tcp-static"
+bind = "127.0.0.1:9000"
+upstream = "db.example.internal:5432"
+```
+
+Loopback only. Use an ASCII DNS name or IP with a nonzero upstream port.
+
+### SOCKS5
+
+```toml wrap
+[[listeners]]
+kind = "socks5"
+bind = "127.0.0.1:1080"
+```
+
+Authentication is required off loopback and optional on loopback.
+
+```toml wrap
+[listeners.authentication]
+credential_sha256 = "<SHA-256 of exact username:password>"
+```
 
 ## Safety
 
-```toml
+```toml wrap
 [safety]
 allow_non_loopback = false
 private_destinations = "protect"
@@ -78,103 +107,80 @@ loopback_destinations = "protect"
 metadata_destinations = "protect"
 ```
 
-Each destination control accepts `protect` or `allow`. Unspecified and
-multicast IPs always produce deny decisions. Observe mode records destination
-guard denials without executing them; enforce mode blocks them.
-`allow_non_loopback` only permits validation to continue: remote HTTP and
-SOCKS5 still require authentication, and remote static TCP is always unsupported.
+`allow_non_loopback` permits an authenticated HTTP or SOCKS5 listener to bind beyond loopback. Static TCP always stays local.
 
-Known metadata addresses include `169.254.169.254`, `100.100.100.200`, and
-`fd00:ec2::254`. Guards run after DNS against every address.
+Each destination class accepts `protect` or `allow`. Guards check every resolved address. Known metadata addresses include `169.254.169.254`, `100.100.100.200` and `fd00:ec2::254`. Unspecified and multicast addresses always produce denials. Blocking requires Enforce.
 
 ## Limits
 
-All values must be non-zero.
+All `[limits]` values must be positive. Times are milliseconds. Sizes are bytes.
 
-| Key | Default | Meaning |
+| Key | Default | Bound |
 | --- | ---: | --- |
-| `connections` | `1024` | Concurrent flows per listener |
-| `header_bytes` | `65536` | Maximum accepted HTTP header bytes |
-| `body_prefix_bytes` | `65536` | Maximum body prefix available to bounded inspection |
-| `connect_timeout_ms` | `10000` | DNS resolution, upstream connect, and protocol-handshake budget where applied |
-| `read_timeout_ms` | `30000` | HTTP request-header and body-frame read budget |
-| `idle_timeout_ms` | `60000` | Relay read/write inactivity budget |
-| `paused_flows` | `16` | Simultaneously paused interactive flows |
-| `interception_timeout_ms` | `30000` | Hook/manual/TLS interception wait budget |
-| `ui_event_capacity` | `1024` | Best-effort UI event queue capacity |
-| `ui_content_bytes` | `65536` | Payload bytes retained for each TUI traffic side or latest repeat response |
-| `ui_retained_rows` | `128` | Traffic rows and HTTP/1.1 repeat workspaces retained by the TUI |
+| `connections` | 1024 | Concurrent flows per listener |
+| `header_bytes` | 65536 | HTTP header size |
+| `body_prefix_bytes` | 65536 | Inspected prefix or entire interactive request body |
+| `connect_timeout_ms` | 10000 | DNS, upstream connection and applicable handshakes |
+| `read_timeout_ms` | 30000 | HTTP request header or body frame reads |
+| `idle_timeout_ms` | 60000 | Inactivity during relay |
+| `paused_flows` | 16 | Requests awaiting an operator |
+| `interception_timeout_ms` | 30000 | Hook and operator wait time |
+| `ui_event_capacity` | 1024 | Queued UI events |
+| `ui_content_bytes` | 65536 | Content per side or latest Repeat response |
+| `ui_retained_rows` | 128 | Traffic rows and Repeat workspaces |
 
-```toml
-[limits]
-connections = 1024
-header_bytes = 65536
-body_prefix_bytes = 65536
-connect_timeout_ms = 10000
-read_timeout_ms = 30000
-idle_timeout_ms = 60000
-paused_flows = 16
-interception_timeout_ms = 30000
-ui_event_capacity = 1024
-ui_content_bytes = 65536
-ui_retained_rows = 128
+- `ui_retained_rows ≥ paused_flows`
+- `ui_content_bytes ≥ body_prefix_bytes` in interactive mode
+- `header_bytes + ui_content_bytes` must fit in `usize`.
+
+`ui_retained_rows` also bounds both Repeat queues. Delete an idle workspace to make room. UI retention is independent of audit capture.
+
+## Policy
+
+```toml wrap
+[policy]
+generation = 1
+default_action = "allow"
 ```
 
-`ui_retained_rows` must be at least `paused_flows`, so a paused request cannot
-be made unreachable by row eviction. In interactive mode, `ui_content_bytes`
-must be at least `body_prefix_bytes`. `header_bytes + ui_content_bytes` must fit
-in `usize`; invalid combinations fail before listener startup. These TUI
-retention limits do not enable payload audit capture.
-`ui_retained_rows` also bounds the independent repeat request/result channels.
-When the workspace limit is reached, the operator must delete a non-running
-workspace; drafts are not silently evicted.
+Use a positive generation. Choose `allow` or `deny` as the default. A [TCP detour](/guides/tcp-and-socks5/#tcp-detours) is available only to a rule requiring `tcp` and using pre-DNS inputs.
 
-## Audit
+### ACL rules
 
-```toml
-[audit]
-path = "."
-channel_capacity = 1024
-failure_policy = "fail-closed"
-redact_query_parameters = ["access_token", "api_key", "password", "secret", "token"]
-checkpoint_interval = 1000
-# checkpoint_signing_key = "/etc/freja/audit-ed25519-seed.hex"
+```toml wrap
+[[policy.rules]]
+id = "deny-admin"
+matcher = { kind = "all", value = [
+  { kind = "destination-host", value = { kind = "suffix", value = "example.com" } },
+  { kind = "http-method", value = ["POST", "DELETE"] },
+  { kind = "http-path-prefix", value = "/admin" },
+] }
+action = "deny"
 ```
 
-`failure_policy` is `fail-open` or `fail-closed`. `channel_capacity` must be
-positive. When a signing key is configured, `checkpoint_interval` must also be
-positive. The key file contains exactly 32 seed bytes as 64 hexadecimal
-characters and, on Unix, must not be group/other accessible.
+Use unique IDs. The first matching rule wins. Write each expression as `{ kind = "...", value = ... }`.
 
-An existing directory in `path` produces a unique segment and is the default;
-`.` therefore supports repeated local runs without overwriting earlier audit
-data. A file path uses exclusive creation and is never overwritten. New segment
-files use owner-only `0600` permissions on Unix; operators must also protect the
-containing directory.
+| `kind` | `value` |
+| --- | --- |
+| `all` | Nonempty array, every child must match |
+| `any` | Nonempty array, first matching child supplies reasons |
+| `not` | One nested condition |
+| `source-ip` | IPv4 / IPv6 CIDR |
+| `destination-ip` | IPv4 / IPv6 CIDR after DNS |
+| `destination-host` | `{ kind = "exact", value = "example.com" }` or use `suffix` |
+| `destination-port` | `{ start = 1, end = 65535 }` inclusive |
+| `protocol` | `http` or `tcp` |
+| `http-method` | Array of method names, case insensitive |
+| `http-path-prefix` | Path prefix |
+| `http-header` | `{ name = "x-name", value_contains = "abc" }` |
 
-## Capture
-
-```toml
-[capture]
-mode = "metadata-only"
-```
-
-Or explicitly persist a bounded plaintext prefix as hexadecimal:
-
-```toml
-[capture]
-mode = "prefix"
-max_bytes = 4096
-```
-
-`max_bytes` must be positive and no greater than
-`limits.body_prefix_bytes`.
+HTTP conditions need HTTP inputs. Header names are case insensitive. Optional `value_contains` matches a byte substring.
 
 ## Inspection
 
-```toml
+```toml wrap
 [inspection]
-mode = "streaming" # or "preflight"
+mode = "streaming"
 
 [[inspection.patterns]]
 detector_id = "marker"
@@ -187,34 +193,26 @@ action = "deny"
 tags = ["signature"]
 ```
 
-Pattern fields:
+Use `streaming` (default) or `preflight`. See [when each mode can block](/guides/policy-and-inspection/#streaming-versus-preflight).
 
-| Key | Required | Default / values |
-| --- | --- | --- |
-| `detector_id` | yes | Unique non-empty identifier |
-| `rule_id` | yes | Non-empty decision-trace identifier |
-| `pattern_hex` | yes | Non-empty valid hexadecimal bytes, no longer than `limits.body_prefix_bytes` |
-| `severity` | no | `high`; also `informational`, `low`, `medium`, `critical` |
-| `confidence` | no | `confirmed`; also `heuristic`, `probable` |
-| `directions` | no | all four body/stream directions |
-| `action` | no | `deny`; `allow` is also valid, detour is invalid |
-| `tags` | no | empty string list |
+| Pattern field | Required value or default |
+| --- | --- |
+| `detector_id` | Required, unique and nonempty |
+| `rule_id` | Required, nonempty trace identifier |
+| `pattern_hex` | Required, nonempty hex bytes within `limits.body_prefix_bytes` |
+| `severity` | `high` by default, also `informational`, `low`, `medium`, `critical` |
+| `confidence` | `confirmed` by default, also `heuristic`, `probable` |
+| `directions` | All four directions below |
+| `action` | `deny` by default, also `allow` |
+| `tags` | `[]` |
 
-Directions are `client-to-upstream`, `upstream-to-client`,
-`http-request-body`, and `http-response-body`. Detector IDs must be unique.
+Directions — `client-to-upstream`, `upstream-to-client`, `http-request-body`, `http-response-body`.
 
 ## TLS
 
-Tunnel mode is the default:
+The default is `handling = "tunnel"`. [Interception](/guides/tls-interception/) requires a certificate, private key and nonempty hostname list.
 
-```toml
-[tls]
-handling = "tunnel"
-```
-
-Interception requires all security inputs:
-
-```toml
+```toml wrap
 [tls]
 handling = "intercept"
 ca_certificate = "/etc/freja/ca.pem"
@@ -226,118 +224,34 @@ intercept_hosts = [
 leaf_cache_entries = 256
 ```
 
-`leaf_cache_entries` defaults to 256 and must be positive. `intercept_hosts`
-must be non-empty. IP literals do not match hostname patterns.
+`leaf_cache_entries` defaults to 256 and must be positive. IP literals never match.
 
-## Policy
+## Audit
 
-```toml
-[policy]
-generation = 1
-default_action = "allow"
+```toml wrap
+[audit]
+path = "."
+channel_capacity = 1024
+failure_policy = "fail-closed"
+redact_query_parameters = ["access_token", "api_key", "password", "secret", "token"]
+checkpoint_interval = 1000
+# checkpoint_signing_key = "/etc/freja/audit-ed25519-seed.hex"
 ```
 
-Generation must be non-zero. Actions are `allow`, `deny`, or a TCP detour:
+Choose `fail-closed` or `fail-open`. Use a positive channel capacity. Existing directories get a unique file per run (`0600` on Unix). A file path must be unused. Protect the directory too.
 
-```toml
-action = { detour = { host = "sinkhole.example", port = 9000 } }
+Signing requires a positive checkpoint interval and a 32-byte seed encoded as 64 hexadecimal characters. On Unix, deny group and other access to the key. See [audit and replay](/guides/audit-and-replay/).
+
+## Capture
+
+The default `mode = "metadata-only"` omits raw payloads. The following option stores readable bytes in hexadecimal. Set `max_bytes` between 1 and `limits.body_prefix_bytes`.
+
+```toml wrap
+[capture]
+mode = "prefix"
+max_bytes = 4096
 ```
-
-Detour cannot be the default action and is valid only for requested-stage
-expressions that explicitly require protocol `tcp`.
-
-### ACL rules
-
-```toml
-[[policy.rules]]
-id = "deny-admin"
-matcher = { kind = "all", value = [
-  { kind = "destination-host", value = { kind = "suffix", value = "example.com" } },
-  { kind = "http-method", value = ["POST", "DELETE"] },
-  { kind = "http-path-prefix", value = "/admin" },
-] }
-action = "deny"
-```
-
-Rule IDs must be unique. Rules are declaration-ordered and first-match. Match expressions use
-`{ kind = "...", value = ... }`:
-
-| Kind | Value |
-| --- | --- |
-| `all` | Non-empty array; every child must match |
-| `any` | Non-empty array; first matching child contributes reasons |
-| `not` | One nested expression |
-| `source-ip` | IPv4/IPv6 CIDR string |
-| `destination-ip` | IPv4/IPv6 CIDR string; available after DNS |
-| `destination-host` | `{ kind = "exact" | "suffix", value = "hostname" }` |
-| `destination-port` | `{ start = 1, end = 65535 }`, inclusive |
-| `protocol` | `http` or `tcp` |
-| `http-method` | Array of method strings, compared case-insensitively |
-| `http-path-prefix` | String prefix |
-| `http-header` | `{ name = "x-name", value_contains = "optional bytes" }` |
-
-HTTP-specific leaves do not match requested/resolved/TCP facts. Header names
-are case-insensitive; `value_contains` is an optional byte substring.
-
-## Listeners
-
-At least one `[[listeners]]` table is required. Listen addresses must be socket
-addresses such as `127.0.0.1:8080` or `[::1]:8080`.
-
-### HTTP forward proxy
-
-```toml
-[[listeners]]
-kind = "http-forward"
-bind = "127.0.0.1:8080"
-connect_ports = [443]
-```
-
-`connect_ports` defaults to `[443]` and cannot be empty. A remote listener also
-requires:
-
-```toml
-[listeners.authentication]
-realm = "Freja"
-credential_sha256 = "<64 hex characters>"
-```
-
-Realm defaults to `Freja` and must be non-empty visible ASCII without quotes or
-backslashes.
-
-### Static TCP
-
-```toml
-[[listeners]]
-kind = "tcp-static"
-bind = "127.0.0.1:9000"
-upstream = "db.example.internal:5432"
-```
-
-The upstream requires a non-zero port. Hostnames use ASCII DNS syntax. The
-listener must remain loopback-bound.
-
-### SOCKS5
-
-```toml
-[[listeners]]
-kind = "socks5"
-bind = "127.0.0.1:1080"
-```
-
-Remote SOCKS5 requires:
-
-```toml
-[listeners.authentication]
-credential_sha256 = "<SHA-256 of exact username:password>"
-```
-
-The same digest can be used on a loopback listener when local authentication is
-desired.
 
 ## Hot-reload compatibility
 
-SIGHUP may change policy rules/generation, destination guards, enforcement,
-inspection rules, and inspection mode. All other sections require restart.
-Freja validates the complete candidate before comparing compatibility; a
-failure leaves the old snapshot active.
+On Unix, SIGHUP can change policy and generation, destination guards, enforcement and inspection rules or mode. Restart for other changes. Freja validates the whole file and retains the current settings on failure. [Apply a change with systemd](/guides/production-deployment/#reload-policy).

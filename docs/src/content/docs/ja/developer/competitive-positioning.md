@@ -1,8 +1,8 @@
 ---
-title: Competitive positioning
-description: 既存proxy ecosystemと、Frejaが意図的に重視するproduct qualityです。
+title: Freja が向いている場面
+description: 手元の通信を調査するときに Freja で確かめられることと、関連するプロジェクトを紹介します。
 publishedAt: 2026-08-31
-updatedAt: 2026-08-31
+updatedAt: 2026-12-20
 tags:
   - プロジェクト
   - positioning
@@ -10,22 +10,21 @@ sidebar:
   order: 6
 ---
 
-Frejaはprotocol breadthやraw proxy performanceだけを主な競争軸にしません。VEY、Rama、mitmproxy、Hudsucker、Squidはすでに存在し、このproblem spaceの重要部分をcoverしています。
+たとえば、拒否ルールに一致した GET に 200 が返ったとします。Freja なら、どの条件が一致したのか、拒否を実行する設定だったのかを調べられます。さらに、変更したルールを当時の記録で試せます。ここまでを 1 台のマシンで完結できます。
 
-- **VEY**: forward、stream、interception、ACL、inspectionを持つ広範なRust proxy
-- **Rama**: proxy/traffic toolingを持つprogrammable Rust networking framework
-- **mitmproxy**: matureでinteractive/scriptableなHTTP/TLS inspection proxy
-- **Hudsucker**: RustのHTTP/S interception library
-- **Squid**: matureなforward proxyで、ordered ACL/adaptation behaviorのreference
+## 確かめたいことから選ぶ
 
-Rust、ACL、forward proxy、TLS interception、L4/L7併用、performanceだけではFreja固有のdifferentiatorになりません。
+| 知りたいこと | 確認方法 |
+| --- | --- |
+| どのルールが一致し、なぜサーバーに届いたのか | [Diagnostics](/ja/guides/tui-and-hooks/) で選んだ取引のポリシー世代、判定、適用モードを見る |
+| リクエストの一部を変えたらどうなるか | ローカルサーバーで[編集と再送](/ja/guides/edit-and-repeat/)を試す。[型付きフック](/ja/developer/hooks/)が変更内容を伝え、HTTP のメッセージ境界はプロキシが管理する |
+| 端末画面を開かずに同じルールを使えるか | [ヘッドレスの設定](/ja/reference/configuration/#サンプル設定)で起動する。TUI と同じ仕組みで評価する |
+| 昨日の通信を今のルールでどう判定するか | [オフラインでの再評価](/ja/guides/audit-and-replay/)で、記録に残った入力を同じ仕組みで評価する。マスキングや保存上限によって確認できる範囲が変わる |
 
-Frejaは代わりに次を重視します。
+監査では機密情報を伏せ、ハッシュで記録をつないで改変を検出できるようにします。何を保存し、誰に閲覧を許可するかを決める前に[脅威モデル](/ja/developer/threat-model/)を確認してください。
 
-- explainable deterministic policy decisionをfirst-class dataにする
-- 任意HTTP wire byteを出せないtyped Hook
-- live、headless、TUI、offline replayでpipelineを共有
-- privacy-awareでredacted、tamper-evidentなaudit record
-- controlled/air-gapped環境向けlocal-first運用
+## 関連するプロジェクト
 
-public claimは実装/test済みbehaviorに限定します。currentでreproducibleなevidenceなしにprotocol supportやbenchmarkをuniqueと表現しないでください。
+比較の基準は用途によって変わります。**VEY** は転送、ストリームの中継、ACL、検査を扱います。**Rama** は Rust でネットワーク処理を組み立てるためのフレームワークです。**mitmproxy** は対話操作やスクリプトで HTTP/TLS を調べられます。**Hudsucker** は HTTP/S の通信に介入する Rust ライブラリです。**Squid** は順序付き ACL や通信内容の変換に対応するフォワードプロキシです。
+
+Rust の採用、フォワードプロキシ、ACL、TLS 復号、L4 と L7 の両対応は、ほかのプロジェクトにも見られます。性能を比較する場合は、通信の内容と量、検査の範囲、ログの設定をそろえて測定してください。

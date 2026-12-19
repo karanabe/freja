@@ -1,177 +1,108 @@
 ---
-title: TUIと型付きHook
-description: ratatuiでflowを観測し、automaticまたはinteractive Hookの挙動を理解します。
+title: 通信と判断の根拠を読む
+description: Traffic で選んだ通信を Diagnostics で追い、どのルールがどの接続先に適用されたかを調べます。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-15
+updatedAt: 2026-12-20
 tags:
   - TUI
   - Hook
   - interception
 sidebar:
-  order: 5
+  order: 2
 ---
 
-TUIは表示modeであり、enforcement modeではありません。immutableで上限付きのsnapshotを受け取り、live network sessionを所有しません。
+<a id="tuiを有効にする"></a>
 
-## TUIを有効にする
+[最初の GET](/ja/guides/getting-started/) を通した後、端末 B の Freja を開いたままにします。終了していたら `cargo run -p freja` で起動し、もう一度 GET を通します。サンプルの TOML はローカル宛ての通信を明示的に許可しているため、判断が変わります。
 
-```toml
+**画面の共有には注意してください。** 監査ファイルで伏せた Cookie や認証情報、クエリの値、ルールの条件も、操作中の画面では読める場合があります。
+
+<a id="navigationとinteractive操作"></a>
+
+## 1 で通信を選ぶ
+
+`1` を押すと **Traffic** の **Flows** に移ります。`j` / `k` または上下の矢印キーで、200 が返った GET を選びます。HTTP では 1 往復（`TransactionId`）、TCP では 1 接続（`SessionId`）が 1 行です。同じ URL が並んだら ID で見分けます。
+
+| やりたいこと | キー |
+| --- | --- |
+| 長いリクエストや応答を読む | `h` でリクエスト、`l` で応答を選択。`v` で左右分割、左だけ、右だけの順に切り替え |
+| 操作する欄を移す | Tab または Ctrl+`j` / Ctrl+`l` で次へ、Ctrl+`h` / Ctrl+`k` で前へ |
+| 詳細をスクロールする | `j` / `k` または矢印で 1 行、PageDown / PageUp で 10 行 |
+| 選んだ欄を拡大して戻る | Enter で拡大、`q` で閉じる。画面を切り替える前に拡大を解除 |
+| 表示形式を変える | `m` で Pretty、Raw、Hex の順に切り替え |
+| Freja を終了する | `Q` または Ctrl+C。編集中でも終了 |
+
+**HTTP paused** なら `c` で転送、`r` で拒否、`e` または `i` で編集します。`x` は変更を取り消し、元の内容で転送します。**大文字の `R` は元のリクエストを直ちに転送**し、[再送用のコピー](/ja/guides/edit-and-repeat/)を残します。
+
+## 評価で使ったルールを確認する
+
+`2` で **Diagnostics** を開きます。図は同じ取引の一部を省略したものです。上段で `j` / `k` を押し、`>` を拒否の行に合わせます。ここでは矢印キーが本文のスクロール、`z` が拡大です。拡大すると長いリクエストの概要を最大 6 行まで読めます。
+
+```text
++ Findings / DecisionTrace ---------+
+| Transaction: <ID>                 |
+| Request: GET .../get?commit=...   |
+|   decision Allow rule=<default>   |
+| > decision HttpReject             |
+|  rule=protect-loopback-destination|
++ Operational logs -----------------+
+| ... audit segment created ...     |
++ Statistics -----------------------+
+| UI dropped=0 capture failures=0   |
++-----------------------------------+
+```
+
+選んだ行で Enter を押し、**Rule detail** で次の行を探します。
+
+```text wrap
+Evaluation #2 | generation=1 | stage=ResolvedDestination
+Source: DestinationGuard | Enforcement at decision: Observe
+Rule ID: protect-loopback-destination
+...
+destination-address-class: 127.0.0.1 (loopback)
+```
+
+世代 1 のポリシーが接続先を確認したとき、`127.0.0.1` はループバックに該当しました。組み込みの保護ルールは拒否と判断しましたが、**Observe** なので記録して転送を続けました。実際に届いたかはサーバーのログと Traffic の応答で確認します。`q` か Enter で元の位置に戻れます。
+
+### 1 件の通信に複数の行がある理由
+
+- 名前解決前の `evaluated=unresolved` は、要求されたホストとポートに対する評価です。その後は調べた各 IP アドレスが出ます。評価したアドレスへの接続が成功したとは限りません。
+- **Finding** は検出した事実です。ポリシーが選んだ処理を見るには **Decision** を選びます。アクセス制御リスト（ACL）では、条件の不一致、必要な情報がまだない場合、先のルールが一致して評価を省いた場合を区別します。たとえば名前解決の段階では HTTP のパスを判定できません。
+- 詳細には当時の条件と設定された動作、条件式全体の評価結果が出ます。ACL が空でも接続先の保護や本文の検査は別に働きます。[ACL が一致する例を試す](/ja/guides/policy-and-inspection/)。
+
+新しい通信が届いたり設定が変わったりしても、開いている詳細は当時の評価を示します。Home で先頭に戻れます。履歴の上限で評価が消えたら、`j` / `k` で別の評価を選ぶか、Traffic に戻ります。省略や定義の欠落は画面に表示されます。[ルールの記録方法](/ja/developer/architecture/)も参照してください。
+
+<a id="repeat-workspace"></a>
+
+## 3 で再送結果を見比べる
+
+`3` で **Repeat** に保存した下書きに戻れます。一覧の ID は**コピー元**の取引です。送信のたびに Traffic に新しい行ができます。[POST を編集して再送する](/ja/guides/edit-and-repeat/)手順で応答を比べてみてください。
+
+## Raw が表示されないとき
+
+**Pretty** は解析したヘッダーと本文を折り返し、正しい JSON には字下げを付けます。**Raw** は受信したバイト列を保持した範囲で表示し、制御文字をエスケープします。**Hex** では同じ内容を位置と ASCII 表示付きで読めます。
+
+| 通信 | Raw と Hex の内容 |
+| --- | --- |
+| 明示プロキシを通った平文の HTTP/1 | 受信したバイト列を上限まで表示 |
+| Freja 自身の応答、TLS を復号した HTTP/1、HTTP/2、Repeat の結果 | 利用不可。解析結果は Pretty で確認 |
+| TCP | 各方向で保持できた範囲のバイト列 |
+
+**Statistics** に画面更新の取りこぼし、取得失敗、切り詰めの件数が出ます。負荷が高いと表示や運用ログが一部抜けても通信は続きます。監査には独立した[書き込みの設定](/ja/guides/audit-and-replay/)があります。
+
+<a id="hook-mode"></a>
+
+## 操作待ちの有無を変える
+
+組み込み設定では `ui` が画面の有無、`enforcement` がポリシーの適用、`hooks` が手動操作の有無を決めます。
+
+```toml wrap
 [runtime]
 ui = "tui"
 enforcement = "observe"
 hooks = "interactive"
 ```
 
-組み込みinteractive profileは直接起動できます。
-
-```sh
-cargo run -p freja
-```
-
-`examples/config/tui/freja.toml`はmulti-listener TUI profile向けにenforcementを明示的に有効化します。`examples/config/tui/freja.interactive.toml`は、小さい上限とpreflight inspectionを使うHTTP専用enforcement variantです。各example profileはlistener portを共有するため、1つずつ起動してください。
-
-実terminalでFrejaを起動します。この画面のtraffic contentは意図的にredactせず、credential、cookie、query secret、個人情報を含む可能性があります。信頼できるlocal terminalだけで使用してください。audit redactionは変更されません。
-
-[HTTP/1.1 browser form lab](../../use-cases/browser-form-lab/)ではfocused profileとlocalな合成入力用
-originを使い、browser proxy設定、入口ページのpause、continue、許可されたheader/body
-編集、reject、Repeatとorigin到達を確認します。
-
-TUIには3 pageあります。
-
-- **1 Traffic**: 上25%をfull-widthのFlows listに使い、残りをdefaultでRequest/Client-to-Upstream 50%とResponse/Upstream-to-Client 50%に分割します。HTTPの1 rowは`TransactionId`、TCPの1 rowは`SessionId`を表します。
-- **2 Diagnostics**: 上45%をFindings / DecisionTrace、可変の中央領域をOperational logs、末尾8 rowをStatisticsに使います。
-- **3 Repeat**: 上25%に保持したHTTP/1.1 workspaceを表示し、残りを編集可能requestと最新response/failureに分割します。
-
-DiagnosticsのFindings / DecisionTrace欄では、選択中のHTTP取引IDと観測済みrequest行を、scrollする評価行の上に固定表示します。同じURLへの繰り返しrequestは、省略しない取引IDで区別できます。request概要は通常最大2行、`z`で欄を拡大すると最大6行を使い、表示しきれない末尾には`... [shortened]`を付けます。拡大すると長いtargetをより多く確認でき、評価行は引き続きscrollできます。
-
-各decision行には、その評価の接続情報を`接続元IP -> 要求先host:port / evaluated=IP:port`として付けます。DNS前は`evaluated=unresolved`、DNS候補の評価は各候補IP、HTTP bodyとCONNECT tunnelの検査は選択された接続先IPを表示します。評価結果と接続情報を一緒に保持するため、後から別のIPやrequestが届いても過去行の対象は変わりません。評価対象IPは接続成立の証明ではありません。評価時の接続情報がない行は`connection: unavailable`と表示します。
-
-CONNECTは観測済みmethodとauthorityを表示し、tunnel内のURLは推定しません。origin-formや`*`のtargetには、同じ取引で観測したHost headerを明示します。request情報やHost headerがなければunavailableと表示し、sessionのtargetや別requestから補完しません。bounded snapshotを使い、terminal control文字をescapeし、payload captureや永続保存は追加しません。各Finding / DecisionTraceの評価行を維持し、Allowを通信成功や安全性の保証として扱いません。
-
-HTTP Prettyはparsed request/status line、header、上限付きbodyをterminal幅で折り返します。有効なJSON bodyはindentします。Rawは保持した正確なHTTP/1 ingress byteを表示し、terminal control byteをescapeします。Hexは同じbyteをoffset/ASCII付きで表示します。正確なHTTP Rawは現在plain explicit HTTP/1 forwardingで利用できます。local synthetic response、intercepted HTTP/1、HTTP/2はsemantic Prettyを表示し、Raw unavailableを明示します。TCPのRaw/HexはHTTP message captureではなく、上限付きobserved stream snapshotを使います。
-
-Raw captureはTUI専用のbest-effort observerです。headless modeには設置せず、forwardingを遅延できません。protocol結果はHyperがacceptedしたrequestを正とします。capture failure/truncationはnetwork結果を変えずStatisticsに表示します。
-
-operational `tracing` lineはraw terminalへ直接書かず、同じbounded presentation channelを通るためcursor位置とlayoutを壊しません。best-effort queueが満杯でもforwardingは継続し、data-plane metrics snapshotの`event_sink_dropped_events`が増えます。
-
-normal exit、error、panic unwind時にはRAII guardがterminalを復元します。cleanupできない方法でprocessを終了した場合は、shellのterminal reset commandを実行してください。
-
-## Hook mode
-
-| mode | 挙動 |
-| --- | --- |
-| `disabled` | 登録済みHookを呼び出さない。headless profileが選択 |
-| `automatic` | 登録済みin-process Hookをtimeout付きで実行 |
-| `interactive` | default。上限付きHTTP requestごとに1回だけTUI decisionまでpause |
-
-interactive modeには`ui = "tui"`が必要で、不正な組み合わせは設定compile時に失敗します。enforcementが制御するのはpolicy actionでありoperator responseではないため、observe modeでもcontinue、reject、edit decisionは有効です。
-
-automatic HookはHTTP request head/body、HTTP response head/body、両方向のTCP chunkという6つのtyped stageを維持します。HTTP Hookは型付きheaderまたはdecoded-body mutation planを返します。hop-by-hop header変更は拒否し、body置換後はHTTP engineがframingと`Content-Length`を再構築します。Hookは任意HTTP wire byteを書けません。
-
-interactive controlは意図的に狭くしています。Frejaは`limits.body_prefix_bytes`以内でHTTP requestを収集し、preflight inspectionと登録済みrequest mutationを行った後、upstream forwarding前に1回pauseします。interactive上限を超えるrequest bodyには413を返します。responseは表示するだけでpauseしません。CONNECTはcommit前にempty bodyで1回pauseします。TCPは観測可能ですがoperator pauseを行わずforwardingを継続します。manual TCP drop/mutationはdeferredです。
-
-:::note
-同梱CLIのautomatic hook registryは現在空です。automatic modeはFreja crateをembedし、in-process Hookを登録するapplication向けです。設定だけでHook codeをloadすることはありません。
-:::
-
-
-## 評価で使ったルールを確認する
-
-TrafficでHTTP取引またはTCP sessionを選び、`2`でDiagnosticsへ移ります。
-Findings / DecisionTraceでは`j`/`k`で次／前の**Decision**を選択し、`>`で明示します。
-`Enter`で読み取り専用の詳細を開きます。Findingは観測結果であり、detector IDが
-rule IDと同じでもDecisionとして選択しません。`z`でペインを拡大し、arrowと
-PageUp/PageDownで評価本文をscrollできます。詳細内では`j`/`k`、arrow、
-PageUp/PageDownでscrollし、Homeで先頭へ戻ります。`Enter`または`q`は詳細だけを
-閉じ、元の選択・閲覧位置・ペイン拡大を維持します。
-
-詳細は取引／session、評価、判断時の世代とstageを示します。ACLでは先に、当時の
-設定件数・宣言順・既定アクション・そのstageで利用できる入力を表示します。
-空のACLなら「ルールが設定されていなかった」と明示します。ルールがあれば、実際の
-条件不一致、必要な情報がそのstageでは未取得、先行ruleの一致による未評価を件数で
-区別し、宣言順にID・条件・アクション・評価結果を表示します。例えばCONNECTの
-`ResolvedDestination`評価では解決済みIPはありますが、HTTP method・path・headerは
-入力に含まれません。path条件の未評価を、安全なpathだったという意味には扱いません。
-接続先保護やpayload inspectionは別のcheckなので、ACLが空でも全保護が無効とは限りません。
-
-定義の条件と設定アクション、記録された一致理由、policyのアクション種別を分けます。
-ACL条件はJSON表現で、
-`all`/`any`の全枝、`not`、両端を含むport範囲、hostnameの照合種別、header substringを
-保持します。detourには接続先も含みます。評価結果は実際に評価した式全体についての
-もので、不一致の各leafの特定や、first-matchで省略したruleの追加評価は行いません。
-検出ルールには実際に選ばれたpattern policy、
-十進数のbyte列、directionを示します。組み込み接続先保護、CONNECT port制限、
-個別ruleのない既定方針は出所を区別し、原文TOMLや設定行番号を作りません。
-
-Observeではpolicy上のdenyが遮断を意味しません。判断時snapshotのenforcementを
-表示しますが、その評価だけから実際の通信結果は確定できず、Streamingで送信済みの
-byteを取り戻すこともできません。
-
-新しい通信が到着してもDiagnosticsの対象アクセスを保ちます。対象を変えるには
-Trafficで別の行を選びます。開いた詳細を固定しても通信は継続します。同じIDのruleを
-reloadしても旧定義を維持し、reload前から継続するscannerも判断時の世代を使います。
-元の評価が保持上限で削除された場合は欠落を表示し、閉じても別の評価へ置き換えません。
-`j`/`k`で保持中の評価を明示的に選ぶか、TrafficからDiagnosticsへ入り直して対象を
-選びます。未保持の定義はunavailableとし、現在の同名ruleで補完しません。
-
-定義は機密を含むlocalな一時情報です。条件・アクションは各16 KiBまで保持し、
-不完全な場合は保持したprefixの前に警告を表示します。ACLの設定情報には既定動作と
-先頭64件までのrule定義を追加保持し、定義一覧全体にも16 KiBの上限を設けます。
-件数はpolicy全体について正確に保持し、採用ruleの定義は一覧の範囲外でも別途保持します。
-件数上限・byte上限の両方による省略を明示します。一致理由は最大64件、
-criterionとvalueは各1 KiB、詳細のrequest概要は16 KiBまでで、省略を明示します。
-既存の行数・行内件数上限と、追加で開く詳細一件に保持量を制限します。terminal control
-文字をescapeし、serializeするUIイベントやauditには定義を入れません。
-audit/replay schema、capture、hook、forwardingの意味は変えません。
-
-無害なfixtureと利用観察の手順は[ルール確認lab](../../developer/testing/#rule-inspection-lab)を参照してください。
-
-
-## navigationとinteractive操作
-
-| key | action |
-| --- | --- |
-| `1` / `2` / `3` | Traffic / Diagnostics / Repeatを選択 |
-| `v` | split / request全幅 / response全幅をcycle |
-| `m` | Pretty / Raw / Hexをcycle |
-| `h` / `l` | request/client側またはresponse/upstream側を選択 |
-| Ctrl+`h` / Ctrl+`k` | 前のpaneへfocusを移動 |
-| Ctrl+`j` / Ctrl+`l`、Tab | 次のpaneへfocusを移動。Repeatではworkspace、request、latest resultの順にcycle |
-| `j` / `k`、arrow | flow/workspace選択またはfocused detail paneをscroll |
-| PageDown / PageUp | 10 row scroll |
-| Enter | Diagnosticsでは選択したDecisionのルールを開く。それ以外はfocused paneを拡大 |
-| Findings / DecisionTraceの`z` | 評価ペインを拡大 |
-| ルール詳細のEnter / `q` | 詳細だけを閉じ、選択・scroll・ペイン拡大を維持 |
-| `q` | floating表示を閉じて戻る |
-| Ctrl+C / `Q` | 終了してterminalを復元 |
-
-requestのpause中は次を操作できます。
-
-| key | action |
-| --- | --- |
-| `c` | 変更せずcontinue |
-| `r` | protocol commit前にreject |
-| `e` | HTTP/1.1 request editorをNormal modeで開く |
-| `i` | HTTP/1.1 request editorをInsert modeで開く |
-| `x` | 保留中の変更をcancel |
-| Shift+`R` | 元requestを変更せずcontinueし、copyをRepeatへ保持 |
-
-Normal modeからは`i`でInsert modeへ入り、arrowまたは`h`/`j`/`k`/`l`で移動し、`s`またはCtrl+Sでvalidateしてsubmitします。Insert modeのEnterは改行を挿入し、Escまたは`jj`でNormal modeへ戻ります。`j`一文字だけ、または`j`の後に別の文字を入力した場合はdraftの文字として残ります。draftを破棄する`q`はNormal modeだけで有効です。Ctrl+Cと`Q`はどちらのmodeでもapplicationを終了します。
-
-同梱editorはtextとして表現できるHTTP/1.1 requestを対象にします。end-to-end headerとUTF-8 bodyを1つの原子的decisionで変更でき、重複headerと複数行bodyにも対応します。method、request target、version、Host、hop-by-hop field、framing headerはread-onlyです。submit時に`httparse`でparseし、型付きmutation planへ変換して設定済みheader/body byte上限を検証した後、proxyが`Content-Length`を再構築します。HTTP/2と非UTF-8 requestは観測できますがtext editorでは開けません。
-
-draftの送信先は、編集を開始したrequestに固定されます。別requestの到着でtrafficの選択行が変わっても送信先は変わりません。元requestがtimeoutまたはcancelされた場合、submit時に期限切れを表示し、変更を送りません。
-
-bounded queue、`limits.paused_flows`、`limits.interception_timeout_ms`により無期限の蓄積を防ぎます。CLIのtimeout動作はfail-closedです。
-
-## Repeat workspace
-
-Shift+`R`は、absolute `http`または`https` targetを持つ、現在pause中のtextual HTTP/1.1 requestだけで利用できます。独立した上限付きdraftを作成し、元requestは変更せず即座にcontinueします。CONNECTとHTTP/2はrepeat modeへ移せません。HTTPS draftはTLS interception allowlistで既に許可されたhostnameだけを対象とし、IP literalは引き続き除外します。
-
-`q`、`1`、`2`で別pageへ戻ってもRepeat workspaceは残ります。個数は`ui_retained_rows`で制限し、draftを暗黙にevictしません。各workspaceのin-flight attemptは1件だけで、最新resultだけを保持します。`j`/`k`またはarrowでworkspaceを選びます。Ctrl+`h` / Ctrl+`k`で前へ、Ctrl+`j` / Ctrl+`l`またはTabで次へ、workspace一覧、編集可能request、latest resultの間をfocus移動できます。detail paneをfocusした後は`j`/`k`、arrow、PageDown/PageUpでscrollできます。`e`/`i`で編集して送信、`s`で保存済みdraftを再送、`d`でin-flightでないworkspaceを削除します。`q`はdraftを削除せずRepeatを開いたpageへ戻ります。
-
-送信ごとに新しい`SessionId`と`TransactionId`を作ります。policy factでは元client IPを維持し、proxy credentialを除去して`Host`とframingを再生成します。そのうえで現在のrequested/resolved destination check、HTTP request/response ACL、inspection、typed Hook、必要なauthenticated upstream TLS、audit、replay-fact publicationを再実行します。interactive brokerだけを意図的に迂回するため、repeat自身は再pauseしません。attemptはlocal TUI内部から生成されるためproxy listener authenticationは再実行しません。response bodyは最後までdrainしますが`ui_content_bytes`までしか保持せず、repeat resultはingress wire captureではないsemantic snapshotなのでRaw/Hexはunavailableを表示します。
-
-CONNECT成功後はtunnelなのでHTTP reject/redirectを挿入できません。manual actionは編集内容を保存せず監査します。
-
-開発者向けcontractは[型付きHook設計](/ja/developer/hooks/)を参照してください。
+- `interactive` には TUI が必要です。対象のリクエストを転送前に 1 回だけ止めます。CONNECT を止められるのは本文が空でトンネル確立前のときだけです。応答や TCP 通信は操作を待ちません。
+- `disabled` では操作を待ちません。通信を流しながら画面で観察するには `examples/config/tui/freja.rules.toml` を使えます。
+- `automatic` は組み込み先のアプリケーションが登録したフックを呼び出します。同梱 CLI に登録済みのフックはありません。[フックを呼び出す 6 つの段階](/ja/developer/hooks/)を参照してください。

@@ -1,8 +1,8 @@
 ---
-title: 監査schema
-description: version 2 JSONL field、compatibility、event variant、redaction、hash chain、signed checkpointです。
+title: 監査記録の形式
+description: 取引 ID から操作をたどり、JSONL の項目、イベントの種類、署名の対象を調べます。
 publishedAt: 2026-08-31
-updatedAt: 2026-09-12
+updatedAt: 2026-12-20
 tags:
   - 監査
   - schema
@@ -11,80 +11,92 @@ sidebar:
   order: 3
 ---
 
-Frejaは1行に1つのJSON objectを書きます。新しく書くschema version 2 recordのtop-level fieldは次のとおりです。
+1 行に JSON オブジェクトが 1 つ入ります。まず TUI で控えた `transaction_id` を探し、同じ ID の行を `sequence` 順に読みます。たとえば `c` で転送した場合、最上位の `event` の中に次の記録が残ります。
 
-| field | type | 意味 |
+```json wrap
+{
+  "event_type": "manual-modification",
+  "event": { "action": "continue" }
+}
+```
+
+`event.event_type` は操作の種類、`event.event.action` は選んだ操作です。サーバーからの応答は `http-response-observed` で別に確認します。ファイル全体を変更せずに調べる手順は[監査と再評価](/ja/guides/audit-and-replay/)を参照してください。
+
+## 各行に共通する項目
+
+| 項目 | 型 | 意味 |
 | --- | --- | --- |
-| `schema_version` | integer | 現在は`2`で書き出し、replayは`1`も受け付ける |
-| `sequence` | non-zero integer | 1 segment内でmonotonic |
-| `occurred_at` | integer | Unix時刻millisecond |
-| `session_id` | UUID | connection correlation ID |
-| `transaction_id` | optional UUID | HTTP exchange correlation ID |
-| `policy_generation` | non-zero integer | eventで使用したsnapshot identity |
-| `event` | tagged object | typed event payload |
-| `previous_hash` | optional 16進64文字 | 直前record hash。sequence 1ではなし |
-| `record_hash` | 16進64文字 | それ以前の全record fieldのSHA-256 |
+| `schema_version` | 整数 | 書き出しは `2`。再評価は `1` も受け付ける |
+| `sequence` | 正の整数 | ファイルごとに 1 から始まる連番 |
+| `occurred_at` | 整数 | Unix 時刻（ミリ秒） |
+| `session_id` | UUID | 接続の識別子 |
+| `transaction_id` | UUID、省略可 | HTTP の 1 往復の識別子 |
+| `policy_generation` | 正の整数 | 記録時に使ったポリシーの世代 |
+| `event` | オブジェクト | 種類と内容 |
+| `previous_hash` | 16 進 64 文字、省略可 | 直前の記録のハッシュ。先頭行にはない |
+| `record_hash` | 16 進 64 文字 | この行の上記全項目を使って計算した SHA-256 |
 
-hashはprevious linkを含むdeterministic JSON serializationを対象にします。partial writeが発生したsinkはpoisonされ、誤解を招くchainを継続しません。
+ハッシュは決められた順序で JSON に変換したデータから計算し、前の行への参照も含めます。書き込みが途中で失敗したファイルには追記しません。
 
-## Event type
+<a id="event-type"></a>
 
-`event` objectはkebab-caseの`event_type`と`event` payloadを持ちます。version 2は次を含みます。
+## イベントの種類
+
+`event` の中の `event_type` で種類を判別し、内側の `event` を読みます。
 
 - `connection-accepted`、`target-resolved`、`tunnel-closed`、`flow-closed`
-- 完全なdecision/trace付き`acl-evaluated`、`inspection-evaluated`、`action-executed`
+- 判断とその根拠を含む `acl-evaluated`、`inspection-evaluated`、`action-executed`
 - `http-request-observed`、`http-response-observed`
-- outcomeだけを持つ`proxy-authentication`
-- hashed evidence付き`finding-detected`
-- edit内容を持たない`hook-executed`、`manual-modification`
-- source session/transaction IDだけを持つ`http-repeat-started`
+- 成否だけを記録する `proxy-authentication`
+- 根拠のハッシュを持つ `finding-detected`
+- 編集内容を含めない `hook-executed`、`manual-modification`
+- コピー元の接続 ID と取引 ID だけを記録する `http-repeat-started`
 - `tls-certificate-generated`、`tls-interception-established`
-- `replay-facts-observed`、明示有効化された`payload-prefix-captured`
+- `replay-facts-observed`、明示的に有効化した `payload-prefix-captured`
 - `signed-checkpoint`
 
-version 2は`http-repeat-started`を追加し、それ以前のevent shapeは変更しません。replayはversion 1と2を受け付け、v1と表示されたrecord内のv2専用repeat event、および未知のversionをfield意味の推測なしで拒否します。
+バージョン 2 で `http-repeat-started` が加わりました。ほかのイベントの構造は同じです。再評価では、バージョン 1 の行に含まれる再送イベント、未対応のバージョン、以下の範囲にない値を拒否します。
 
-一部のscalar fieldは閉じたkebab-case vocabularyを使います。wire表現を維持しつつ、
-Freja producerが生成できない値を拒否します。
-
-- `http-response-observed.status`は100から999までのinteger
+- `http-response-observed.status` は 100～999 の整数
 - `proxy-authentication.outcome`は`accepted`または`rejected`
 - `hook-executed.stage`は`http-request-head`、`http-request-body`、
   `http-response-head`、`http-response-body`、`tcp-client-chunk`、
-  `tcp-upstream-chunk`のいずれかで、outcomeは`completed`または`failed`
+  `tcp-upstream-chunk`のいずれかで、結果は `completed`または`failed`
 - `manual-modification.action`は`continue`、`reject`、`edit-headers`、
   `replace-body`、`modify-request`、`cancel-modification`、`failed`のいずれか
-- `flow-closed.outcome`と`tunnel-closed.outcome`はproducerが定義したlifecycle categoryを
-  使う。`completed`、`idle-timeout`、`shutdown`、`inspection-blocked`、
+- `flow-closed.outcome`と`tunnel-closed.outcome` は通信の終了理由を示す。`completed`、`idle-timeout`、`shutdown`、`inspection-blocked`、
   `policy-denied`、`detour-loop`、`dns-failure`、`dns-timeout`、
   `connect-failure`、`connect-timeout`、`relay-failure`、`audit-failure`、
   `hook-failure`、`runtime-failure`、`authentication-failed`、
   `socks-protocol-error`、`connection-limit`、`http-error`、`tunnel-failure`、
   `tls-client-rejected`、`tls-client-timeout`、`tls-upstream-rejected`、
-  `tls-alpn-rejected`、`tls-upstream-timeout`、およびrepeat executorが生成する
-  `repeat-*` failure category
+  `tls-alpn-rejected`、`tls-upstream-timeout`、および再送処理の失敗を表す `repeat-*`
 
-これらのfieldに未知の値がある場合、型なし文字列として扱わずdeserializeに失敗します。
+<a id="redactionとcapture"></a>
 
-## Redactionとcapture
+## 伏せる情報と本文の記録
 
-redactionはhash/serialization前に実行します。Authorization、Proxy-Authorization、Cookie、Set-Cookie、設定したquery parameter名、URL userinfo、replay fact内のsecret headerが対象です。authentication eventにはusername、password、digestを含めません。
+ハッシュの計算と記録の前に、Authorization、Proxy-Authorization、Cookie、Set-Cookie、設定したクエリ項目、URL のユーザー情報、再評価用の機密ヘッダーを伏せます。認証イベントにはユーザー名、パスワード、ハッシュ値を含めません。
 
-defaultはmetadata-onlyです。prefix captureはdirection、protocol、上限付きbyteの16進表現を追加します。16進化は保護ではないため、sensitive plaintextとして扱ってください。
+既定ではメタデータだけを保存します。先頭部分の保存を有効にすると、通信の方向、プロトコル、上限内のバイト列が追加されます。16 進数は元に戻せるため、平文と同様に扱います。
 
-## Signed checkpoint
+<a id="signed-checkpoint"></a>
 
-signed checkpoint payloadは次を持ちます。
+## 署名付きチェックポイント
 
-| field | 意味 |
+| 項目 | 意味 |
 | --- | --- |
-| `covers_sequence` | 直前のsegment sequence |
-| `record_hash` | そのsequenceのhash |
-| `public_key_hex` | Ed25519 verification key |
-| `signature_hex` | Freja domain tag、sequence、hashへの署名 |
+| `covers_sequence` | 直前の記録の連番 |
+| `record_hash` | その記録のハッシュ |
+| `public_key_hex` | Ed25519 の検証用公開鍵 |
+| `signature_hex` | Freja のドメインタグ、連番、ハッシュに対する署名 |
 
-replayはsignatureを検証し、署名位置がcheckpoint recordの実際の直前recordであることを要求します。segment全体の置換に対するauthenticityには、`public_key_hex`をsegment外でpinする必要があります。
+再評価時は署名と、その対象が実際に直前の記録かを確認します。ファイル全体の置き換えを検知するには、別に保管した信頼できる公開鍵を指定します。
 
-## Failure policy
+<a id="failure-policy"></a>
 
-AuditとUI publisherは別のbounded channelです。`fail-closed`はaudit capacityを待ち、consumer closeをenforcement failureとして伝播します。`fail-open`は即座にrejectし、`audit_rejected_events`を増やして、明示された配置判断どおりcallerを継続させます。critical recordを黙ってdropしません。CLIはeventごとにprocess bufferをflushし、audit writerが早期終了またはerrorを返した場合はshutdownします。Unixでは新規segmentを`0600`で作成します。
+## 書き込みに失敗したとき
+
+監査と画面更新は別々の有限のキューを使います。`fail-closed` は空きを待ち、受け手が終了すると失敗を通知します。`fail-open` は待たずに受付失敗を通知して `audit_rejected_events` を増やし、呼び出し元は通信を続けられます。
+
+CLI はイベントごとにバッファーを書き出します。書き込み処理が途中で終了した場合やエラー時は停止します。Unix では新規ファイルの権限は `0600` です。

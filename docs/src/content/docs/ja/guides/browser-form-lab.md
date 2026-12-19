@@ -1,42 +1,40 @@
 ---
-title: browserフォームlabの移転先
-description: 以前のguideとbookmarkから、Use casesの目的別pageへ進む互換案内です。
+title: ブラウザーのフォーム実習の移転先
+description: 以前のガイドで読んでいた項目から、ユースケースの該当ページに移動できます。
 publishedAt: 2026-09-06
-updatedAt: 2026-09-06
+updatedAt: 2026-12-20
 sidebar:
   hidden: true
 pagefind: false
 prev: false
 next:
   link: /ja/use-cases/browser-form-lab/
-  label: lab概要とpage map
+  label: 実習の概要
 ---
 
-このlabは**ユースケース**へ移りました。[lab概要とpage map](../../use-cases/browser-form-lab/)
-から始めるか、bookmarkした項目の移転先を選んでください。
-このpageは旧URLと既知のanchorのための案内です。
+この実習は[ユースケース](../../use-cases/browser-form-lab/)に移りました。途中から再開する場合は、以前読んでいた項目を選んでください。
 
-## Quickstart
+<a id="quickstart"></a>
 
-[labの準備](../../use-cases/browser-form-lab/setup/#quickstart) →
-[最初のGET（TUI図・browser画像）](../../use-cases/browser-form-lab/first-get/)。
-その後は[POST・編集・reject・Repeat・直通対照](../../use-cases/browser-form-lab/interventions/)へ進みます。
+## 実習を始める
+
+[実習の準備](../../use-cases/browser-form-lab/setup/#quickstart)を済ませ、[画面例を見ながら最初の GET を送信](../../use-cases/browser-form-lab/first-get/)します。次に [POST の編集、拒否、再送と直接接続の比較](../../use-cases/browser-form-lab/interventions/)に進みます。
 
 <a id="cleanup"></a>
 
 ## 後片付け
 
-[終了・profileとauditの後片付け](../../use-cases/browser-form-lab/cleanup-and-recovery/#cleanup)。
+[終了の手順と、ブラウザーのプロファイルや監査記録の扱い](../../use-cases/browser-form-lab/cleanup-and-recovery/#cleanup)を確認します。
 
 <a id="web-surfaces"></a>
+<a id="webapi契約"></a>
 
-## Web/API契約
+## フォームと API の仕様
 
-[5 path、receipt、error、既存JSON/curl](../../use-cases/browser-form-lab/http-contract/#web-surfaces)。
+[5 つのパス、受信内容、エラーと既存の JSON API](../../use-cases/browser-form-lab/http-contract/#web-surfaces)を調べられます。
 
 <a id="failure-and-re-entry"></a>
 
 ## 失敗からの復帰と再入力
 
-[症状別の確認と復帰](../../use-cases/browser-form-lab/cleanup-and-recovery/#failure-and-re-entry)、
-[上限と観察記録](../../use-cases/browser-form-lab/cleanup-and-recovery/#bounds-and-observation-record)。
+[症状別の対処](../../use-cases/browser-form-lab/cleanup-and-recovery/#failure-and-re-entry)と[上限や確認結果の記録方法](../../use-cases/browser-form-lab/cleanup-and-recovery/#bounds-and-observation-record)を参照してください。
