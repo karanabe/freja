@@ -44,7 +44,7 @@ behavior; they must not depend on public network services.
   TUI-only plain HTTP/1 request/response ingress capture.
 - `http_forward/repeat.rs` checks fresh IDs and no second pause for HTTP/1.1
   Repeat, authenticated TLS, request denial before connecting, response denial,
-  and bounded retention after mutation.
+  bounded retention after mutation and audit generation across a mid-body reload.
 - `tcp_static.rs` and `socks_forward.rs` cover relay, DNS reauthorization,
   detours, limits, inspection, and authentication.
 - CLI tests cover configuration behavior, no-overwrite audit segments, and

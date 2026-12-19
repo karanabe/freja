@@ -6,11 +6,7 @@ use freja_policy::hook::{
     BodyMutationPlan, ChunkMutationPlan, MutationError, WireBody, apply_body_mutation,
 };
 
-use crate::{
-    DataPlaneServices, ProxyError,
-    destination::{audit_context, record_action},
-    runtime::DecisionSnapshot,
-};
+use crate::{DataPlaneServices, ProxyError, destination::record_action, runtime::DecisionSnapshot};
 
 /// Per-flow detector state with an independent bounded suffix for each direction.
 pub(crate) struct FlowInspector {
@@ -109,7 +105,9 @@ impl FlowInspector {
             Direction::HttpResponseBody => &mut self.http_response_body,
         };
         let findings = scanner.inspect(inspected);
-        let context = audit_context(self.session_id, self.transaction_id, &self.services);
+        let context = self
+            .decision
+            .audit_context(self.session_id, self.transaction_id);
         for finding in findings {
             self.services
                 .publish_finding(context, finding.clone())
@@ -193,7 +191,8 @@ impl FlowInspector {
         self.captured_bytes[index] = self.captured_bytes[index].saturating_add(count);
         self.services
             .publish_capture(
-                audit_context(self.session_id, self.transaction_id, &self.services),
+                self.decision
+                    .audit_context(self.session_id, self.transaction_id),
                 direction,
                 self.protocol,
                 &bytes[..count],
@@ -208,7 +207,9 @@ impl FlowInspector {
         maximum_replacement_bytes: usize,
     ) -> Result<Option<bytes::Bytes>, ProxyError> {
         let input = bytes::Bytes::copy_from_slice(bytes);
-        let context = audit_context(self.session_id, self.transaction_id, &self.services);
+        let context = self
+            .decision
+            .audit_context(self.session_id, self.transaction_id);
         match self
             .services
             .run_tcp_hook(context, direction, input.clone())
@@ -272,7 +273,9 @@ impl FlowInspector {
                 });
             }
         };
-        let context = audit_context(self.session_id, self.transaction_id, &self.services);
+        let context = self
+            .decision
+            .audit_context(self.session_id, self.transaction_id);
         self.services
             .publish_hook_outcome(context, stage, result.is_ok())
             .await?;

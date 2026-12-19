@@ -64,7 +64,7 @@ impl HttpExchange<'_> {
                 .policy()
                 .evaluate_with_definition(PolicyFacts::HttpRequest(&facts));
             let target = EvaluationTarget::Resolved(facts.target().clone());
-            let context = self.audit_context();
+            let context = snapshot.audit_context(self.session_id, Some(self.transaction_id));
             self.services
                 .publish_replay_facts(context, ReplayFacts::HttpRequest(facts))
                 .await?;
@@ -109,7 +109,7 @@ impl HttpExchange<'_> {
         let (decision, definition) = snapshot
             .policy()
             .evaluate_with_definition(PolicyFacts::HttpResponse(&facts));
-        let context = self.audit_context();
+        let context = snapshot.audit_context(self.session_id, Some(self.transaction_id));
         self.services
             .publish_replay_facts(context, ReplayFacts::HttpResponse(facts))
             .await?;

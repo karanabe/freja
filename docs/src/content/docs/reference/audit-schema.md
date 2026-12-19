@@ -36,6 +36,11 @@ Freja writes one JSON object per line. Find the `transaction_id` from Traffic an
 | `previous_hash` | 64-character hex, optional | Prior record hash, absent on sequence 1 |
 | `record_hash` | 64-character hex | SHA-256 of all preceding record fields |
 
+A reload can change `policy_generation` between stages of the same transaction.
+An active scanner's captured prefixes, findings, replay facts and decisions
+keep the scanner's generation. An `action-executed` record uses the generation
+of the decision it applies.
+
 The hash covers deterministic JSON serialization including the previous link.
 A sink that encounters a partial write is poisoned and refuses to continue a
 potentially misleading chain.

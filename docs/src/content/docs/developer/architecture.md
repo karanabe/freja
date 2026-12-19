@@ -94,7 +94,7 @@ The bounded audit channel has its own failure policy. Validated events are redac
 
 ## Reload state
 
-SIGHUP compiles and checks the entire candidate before a single `ArcSwap` replaces the immutable ACL, guards, enforcement mode, inspection program, inspection mode and policy generation. Readers see one consistent snapshot. A running scanner keeps its original program and enforcement mode. Resource changes require restart.
+SIGHUP compiles and checks the entire candidate before a single `ArcSwap` replaces the immutable ACL, guards, enforcement mode, inspection program, inspection mode and policy generation. Readers see one consistent snapshot. A running scanner keeps its original inspection mode, program and enforcement mode. Its audit records retain the generation it started with. Resource changes require restart.
 
 ## Rule inspection evidence
 

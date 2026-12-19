@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use freja_audit::AuditPublisher;
-use freja_domain::{Decision, EnforcementAction, EnforcementMode, InspectionMode};
+use freja_audit::{AuditContext, AuditPublisher, UnixMillis};
+use freja_domain::{
+    Decision, EnforcementAction, EnforcementMode, InspectionMode, SessionId, TransactionId,
+};
 use freja_policy::{
     AclPolicy, DestinationGuard, InspectionProgram,
     hook::{HookFailurePolicy, HookRegistry, HookRunner, InteractiveBroker},
@@ -31,6 +33,20 @@ pub(crate) struct DecisionSnapshot {
 }
 
 impl DecisionSnapshot {
+    /// Correlate facts with their evaluator even when reload occurs during I/O.
+    pub(crate) fn audit_context(
+        &self,
+        session_id: SessionId,
+        transaction_id: Option<TransactionId>,
+    ) -> AuditContext {
+        AuditContext::new(
+            UnixMillis::now(),
+            session_id,
+            transaction_id,
+            self.policy().generation(),
+        )
+    }
+
     pub(crate) fn policy(&self) -> &AclPolicy {
         &self.inner.policy
     }

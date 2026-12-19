@@ -39,7 +39,7 @@ impl HttpService {
             let decision = self.connect_port_denial(target.port(), &snapshot);
             self.services
                 .publish_decision(
-                    exchange.audit_context(),
+                    snapshot.audit_context(self.session_id, Some(transaction_id)),
                     &decision,
                     (
                         freja_policy::evidence::RuleDefinition::ConnectPorts(

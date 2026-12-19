@@ -25,7 +25,7 @@ pub(crate) async fn authorize_and_resolve(
     let addresses = resolve(&selected, resolution_timeout, shutdown).await?;
     services
         .publish(AuditEnvelope {
-            context: audit_context(session_id, transaction_id, services),
+            context: snapshot.audit_context(session_id, transaction_id),
             event: AuditEvent::TargetResolved {
                 requested_host: selected.requested_host().as_host_text(),
                 resolved_addresses: addresses.iter().map(SocketAddr::ip).collect(),
@@ -57,7 +57,7 @@ async fn authorize_requested_target(
     loop {
         services
             .publish_replay_facts(
-                audit_context(session_id, transaction_id, services),
+                snapshot.audit_context(session_id, transaction_id),
                 ReplayFacts::Requested(selected.clone()),
             )
             .await?;
@@ -66,7 +66,7 @@ async fn authorize_requested_target(
             .evaluate_with_definition(PolicyFacts::Requested(&selected));
         services
             .publish_decision(
-                audit_context(session_id, transaction_id, services),
+                snapshot.audit_context(session_id, transaction_id),
                 &requested_decision,
                 (definition, snapshot.enforcement()),
                 EvaluationTarget::Requested(selected.clone()),
@@ -126,7 +126,7 @@ async fn authorize_resolved_targets(
         let resolved = ResolvedTargetFacts::new(selected.clone(), address.ip());
         services
             .publish_replay_facts(
-                audit_context(session_id, transaction_id, services),
+                snapshot.audit_context(session_id, transaction_id),
                 ReplayFacts::Resolved(resolved.clone()),
             )
             .await?;
@@ -136,7 +136,7 @@ async fn authorize_resolved_targets(
         {
             services
                 .publish_decision(
-                    audit_context(session_id, transaction_id, services),
+                    snapshot.audit_context(session_id, transaction_id),
                     &decision,
                     (definition, snapshot.enforcement()),
                     EvaluationTarget::Resolved(resolved.clone()),
@@ -149,7 +149,7 @@ async fn authorize_resolved_targets(
             .evaluate_with_definition(PolicyFacts::Resolved(&resolved));
         services
             .publish_decision(
-                audit_context(session_id, transaction_id, services),
+                snapshot.audit_context(session_id, transaction_id),
                 &decision,
                 (definition, snapshot.enforcement()),
                 EvaluationTarget::Resolved(resolved),
@@ -211,7 +211,12 @@ pub(crate) async fn record_action(
 ) -> Result<(), ProxyError> {
     services
         .publish(AuditEnvelope {
-            context: audit_context(session_id, transaction_id, services),
+            context: AuditContext::new(
+                UnixMillis::now(),
+                session_id,
+                transaction_id,
+                decision.trace().policy_generation,
+            ),
             event: AuditEvent::ActionExecuted { decision },
         })
         .await
@@ -222,12 +227,9 @@ pub(crate) fn audit_context(
     transaction_id: Option<TransactionId>,
     services: &DataPlaneServices,
 ) -> AuditContext {
-    AuditContext::new(
-        UnixMillis::now(),
-        session_id,
-        transaction_id,
-        services.policy().generation(),
-    )
+    services
+        .decision_snapshot()
+        .audit_context(session_id, transaction_id)
 }
 
 async fn resolve(

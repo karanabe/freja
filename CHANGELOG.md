@@ -10,6 +10,11 @@ share one version and are released together.
 - Shared HTTP policy checks, automatic hooks, body inspection and audit
   publication across plain forwarding, intercepted HTTP and Repeat.
 
+### Fixed
+
+- Kept inspection records and executed actions tied to the policy generation
+  that produced them across a reload.
+
 ## 0.3.0
 
 ### Added

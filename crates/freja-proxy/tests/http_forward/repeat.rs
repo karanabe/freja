@@ -1,5 +1,6 @@
 use freja_domain::PolicyStage;
 use freja_policy::hook::{HttpResponseBodyHook, RepeatFailureCategory, RepeatResult};
+use freja_proxy::CaptureSettings;
 
 use super::*;
 
@@ -227,6 +228,88 @@ async fn repeat_preflight_counts_the_full_replacement_before_ui_truncation() {
             ..
         }
     )));
+}
+
+#[tokio::test]
+async fn repeat_stream_keeps_the_scanners_generation_through_reload() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let command = get_request(format!("http://{}/", listener.local_addr().unwrap()));
+    let (services, mut audit) = inspected_services_in_mode(
+        Direction::HttpResponseBody,
+        EnforcementMode::Enforce,
+        InspectionMode::Streaming,
+    );
+    let services = services.with_capture(CaptureSettings::prefix(7).unwrap());
+    let attempt = tokio::spawn(repeat_once(services.clone(), command));
+    let mut upstream = partial_response(listener, &mut audit, |event| {
+        matches!(
+            event,
+            AuditEvent::PayloadPrefixCaptured {
+                direction: Direction::HttpResponseBody,
+                ..
+            }
+        )
+    })
+    .await;
+    let generation = PolicyGeneration::new(32).unwrap();
+    services.reload(
+        AclPolicy::new(generation, Vec::new(), RuleAction::Allow).unwrap(),
+        DestinationGuard::new(local_access()).unwrap(),
+        EnforcementMode::Observe,
+        InspectionProgram::empty(generation),
+        InspectionMode::Preflight,
+    );
+    upstream.write_all(b"LWARE").await.unwrap();
+    let result = attempt.await.unwrap();
+    assert_eq!(
+        result.outcome,
+        RepeatOutcome::Failed(RepeatFailureCategory::Inspection)
+    );
+    let events = collect_events(&mut audit);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.event, AuditEvent::ActionExecuted { .. }))
+    );
+    for event in events {
+        if matches!(
+            event.event,
+            AuditEvent::PayloadPrefixCaptured { .. }
+                | AuditEvent::FindingDetected { .. }
+                | AuditEvent::ReplayFactsObserved {
+                    facts: ReplayFacts::Finding { .. }
+                }
+                | AuditEvent::InspectionEvaluated { .. }
+                | AuditEvent::ActionExecuted { .. }
+        ) {
+            assert_eq!(
+                event.context.policy_generation().get(),
+                31,
+                "{:?}",
+                event.event
+            );
+            assert_eq!(event.context.transaction_id(), Some(result.transaction_id));
+        }
+    }
+}
+
+async fn partial_response(
+    listener: TcpListener,
+    audit: &mut mpsc::Receiver<AuditEnvelope>,
+    ready: impl Fn(&AuditEvent) -> bool,
+) -> TcpStream {
+    timeout(Duration::from_secs(2), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _head = read_head(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nMA")
+            .await
+            .unwrap();
+        while !ready(&audit.recv().await.unwrap().event) {}
+        stream
+    })
+    .await
+    .unwrap()
 }
 
 fn deny_header(name: &str, value: &str) -> AclRule {
