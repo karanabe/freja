@@ -108,7 +108,7 @@ fn validate_proxy_authentication(
 
 fn validate_credential_hash(value: String) -> Result<ProxyCredentialHash, ValidationError> {
     let decoded = hex::decode(value).map_err(ValidationError::InvalidProxyCredentialHash)?;
-    let bytes: [u8; 32] = decoded
+    let bytes = decoded
         .try_into()
         .map_err(|_| ValidationError::InvalidProxyCredentialHashLength)?;
     Ok(ProxyCredentialHash::new(bytes))

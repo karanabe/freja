@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{
+    PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SIGNATURE_LENGTH, Signature, Signer, SigningKey,
+    VerifyingKey,
+};
 use freja_domain::AuditSequence;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
@@ -21,16 +24,19 @@ pub struct SignedCheckpoint {
         serialize_with = "serialize_hex",
         deserialize_with = "deserialize_hex"
     )]
-    public_key: [u8; 32],
+    public_key: [u8; PUBLIC_KEY_LENGTH],
     #[serde(
         rename = "signature_hex",
         serialize_with = "serialize_hex",
         deserialize_with = "deserialize_hex"
     )]
-    signature: [u8; 64],
+    signature: [u8; SIGNATURE_LENGTH],
 }
 
 impl SignedCheckpoint {
+    /// Required width in bytes of an externally pinned verification key.
+    pub const PUBLIC_KEY_BYTES: usize = PUBLIC_KEY_LENGTH;
+
     /// Returns the last ordinary record covered by the signature.
     pub const fn covers_sequence(&self) -> AuditSequence {
         self.covers_sequence
@@ -42,12 +48,12 @@ impl SignedCheckpoint {
     }
 
     /// Returns the fixed-size Ed25519 public verification key.
-    pub const fn public_key(&self) -> &[u8; 32] {
+    pub const fn public_key(&self) -> &[u8; PUBLIC_KEY_LENGTH] {
         &self.public_key
     }
 
     /// Returns the fixed-size Ed25519 signature.
-    pub const fn signature(&self) -> &[u8; 64] {
+    pub const fn signature(&self) -> &[u8; SIGNATURE_LENGTH] {
         &self.signature
     }
 
@@ -77,7 +83,7 @@ impl fmt::Debug for CheckpointSigner {
 
 impl CheckpointSigner {
     /// Creates a signer from an Ed25519 32-byte secret seed.
-    pub fn from_seed(seed: [u8; 32]) -> Self {
+    pub fn from_seed(seed: [u8; SECRET_KEY_LENGTH]) -> Self {
         Self(SigningKey::from_bytes(&seed))
     }
 
@@ -100,7 +106,7 @@ impl CheckpointSigner {
             source,
         })?;
         let decoded = hex::decode(input.trim()).map_err(CheckpointKeyError::Hex)?;
-        let seed: [u8; 32] = decoded
+        let seed: [u8; SECRET_KEY_LENGTH] = decoded
             .try_into()
             .map_err(|_| CheckpointKeyError::InvalidLength)?;
         Ok(Self::from_seed(seed))
@@ -183,7 +189,10 @@ impl fmt::Display for CheckpointKeyError {
             ),
             Self::Hex(_) => formatter.write_str("checkpoint key is not hexadecimal"),
             Self::InvalidLength => {
-                formatter.write_str("checkpoint key must contain exactly 32 bytes")
+                write!(
+                    formatter,
+                    "checkpoint key must contain exactly {SECRET_KEY_LENGTH} bytes"
+                )
             }
             Self::ZeroInterval => formatter.write_str("checkpoint interval must be non-zero"),
         }

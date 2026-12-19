@@ -7,7 +7,7 @@ use std::{
 
 use freja_domain::{
     AuditSequence, Decision, Direction, Finding, HttpStatusCode, PolicyGeneration, Protocol,
-    ReplayFacts, SessionId, TransactionId,
+    ReplayFacts, SHA256_DIGEST_BYTES, SessionId, TransactionId,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use sha2::{Digest, Sha256};
@@ -234,11 +234,11 @@ impl UnixMillis {
 
 /// Stable SHA-256 digest serialized as lower-case hexadecimal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RecordHash(pub(super) [u8; 32]);
+pub struct RecordHash(pub(super) [u8; SHA256_DIGEST_BYTES]);
 
 impl RecordHash {
     /// Returns the raw SHA-256 digest bytes.
-    pub const fn as_bytes(&self) -> &[u8; 32] {
+    pub const fn as_bytes(&self) -> &[u8; SHA256_DIGEST_BYTES] {
         &self.0
     }
 }
@@ -265,9 +265,11 @@ impl<'de> Deserialize<'de> for RecordHash {
     {
         let value = String::deserialize(deserializer)?;
         let decoded = hex::decode(&value).map_err(D::Error::custom)?;
-        let bytes: [u8; 32] = decoded
-            .try_into()
-            .map_err(|_| D::Error::custom("record hash must contain 32 bytes"))?;
+        let bytes = decoded.try_into().map_err(|_| {
+            D::Error::custom(format_args!(
+                "record hash must contain {SHA256_DIGEST_BYTES} bytes"
+            ))
+        })?;
         Ok(Self(bytes))
     }
 }

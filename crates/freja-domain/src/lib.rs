@@ -5,6 +5,9 @@
 //! and data planes. Protocol-aware facts and actions remain detached from wire
 //! parsers and networking runtimes.
 
+/// Fixed width of the SHA-256 digests used for credentials, evidence and audit records.
+pub const SHA256_DIGEST_BYTES: usize = 32;
+
 /// Protocol-aware policy decisions and their explainable traces.
 pub mod decision;
 /// Validated listener and upstream endpoint value types.

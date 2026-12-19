@@ -2,7 +2,7 @@ use std::{error::Error, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use crate::DetectorId;
+use crate::{DetectorId, SHA256_DIGEST_BYTES};
 
 /// Direction in which inspected bytes travel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -60,16 +60,16 @@ pub enum Confidence {
 /// SHA-256 evidence digest. Raw evidence remains outside the default audit path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct EvidenceHash([u8; 32]);
+pub struct EvidenceHash([u8; SHA256_DIGEST_BYTES]);
 
 impl EvidenceHash {
     /// Wraps a SHA-256 digest produced by an inspection implementation.
-    pub const fn from_sha256(bytes: [u8; 32]) -> Self {
+    pub const fn from_sha256(bytes: [u8; SHA256_DIGEST_BYTES]) -> Self {
         Self(bytes)
     }
 
     /// Returns the digest bytes.
-    pub const fn as_bytes(&self) -> &[u8; 32] {
+    pub const fn as_bytes(&self) -> &[u8; SHA256_DIGEST_BYTES] {
         &self.0
     }
 }

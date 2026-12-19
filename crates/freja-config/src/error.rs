@@ -196,7 +196,11 @@ impl fmt::Display for ValidationError {
                 formatter.write_str("proxy credential hash must be hexadecimal SHA-256")
             }
             Self::InvalidProxyCredentialHashLength => {
-                formatter.write_str("proxy credential hash must contain exactly 32 bytes")
+                write!(
+                    formatter,
+                    "proxy credential hash must contain exactly {} bytes",
+                    freja_domain::SHA256_DIGEST_BYTES
+                )
             }
             Self::InvalidProxyAuthenticationRealm => {
                 formatter.write_str("proxy authentication realm is invalid")

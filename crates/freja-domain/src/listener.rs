@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, error::Error, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ListenEndpoint, Port, UpstreamEndpoint};
+use crate::{ListenEndpoint, Port, SHA256_DIGEST_BYTES, UpstreamEndpoint};
 
 /// Invalid listener-specific policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +28,7 @@ impl fmt::Display for ListenerError {
 
 /// SHA-256 digest of the exact HTTP Basic `username:password` credential.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyCredentialHash([u8; 32]);
+pub struct ProxyCredentialHash([u8; SHA256_DIGEST_BYTES]);
 
 impl fmt::Debug for ProxyCredentialHash {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -38,12 +38,12 @@ impl fmt::Debug for ProxyCredentialHash {
 
 impl ProxyCredentialHash {
     /// Wraps a SHA-256 digest calculated from the exact `username:password` bytes.
-    pub const fn new(bytes: [u8; 32]) -> Self {
+    pub const fn new(bytes: [u8; SHA256_DIGEST_BYTES]) -> Self {
         Self(bytes)
     }
 
     /// Returns the digest without exposing the original credential.
-    pub const fn as_bytes(&self) -> &[u8; 32] {
+    pub const fn as_bytes(&self) -> &[u8; SHA256_DIGEST_BYTES] {
         &self.0
     }
 }
