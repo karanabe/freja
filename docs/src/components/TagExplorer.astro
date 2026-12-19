@@ -147,10 +147,11 @@ const tags = [...tagCounts].sort(([a], [b]) => a.localeCompare(b, locale));
 			form.addEventListener('submit', (event) => event.preventDefault());
 			form.addEventListener('reset', () => {
 				selectedTag = '';
+				input.value = '';
 				for (const button of tagButtons) {
 					button.setAttribute('aria-pressed', String(button.dataset.tag === ''));
 				}
-				queueMicrotask(update);
+				update();
 			});
 			input.addEventListener('input', update);
 
@@ -174,8 +175,8 @@ const tags = [...tagCounts].sort(([a], [b]) => a.localeCompare(b, locale));
 <style>
 	.tag-explorer {
 		display: grid;
-		gap: 1.5rem;
-		margin-top: 2rem;
+		gap: 1.25rem;
+		line-height: 1.5;
 	}
 
 	.tag-search {
@@ -242,13 +243,19 @@ const tags = [...tagCounts].sort(([a], [b]) => a.localeCompare(b, locale));
 	.tag-filters button {
 		display: inline-flex;
 		align-items: center;
+		min-height: 2.5rem;
 		gap: 0.5rem;
+		padding: 0.4rem 0.65rem;
+		font-size: var(--sl-text-sm);
+		background: var(--sl-color-bg);
+		overflow-wrap: anywhere;
 	}
 
 	.tag-filters button[aria-pressed='true'] {
 		border-color: var(--project-accent-border);
 		background: var(--project-accent-soft);
 		color: var(--sl-color-accent-high);
+		box-shadow: inset 0 -2px var(--sl-color-accent);
 	}
 
 	.tag-filters button span {
@@ -264,7 +271,7 @@ const tags = [...tagCounts].sort(([a], [b]) => a.localeCompare(b, locale));
 	.tag-result-count,
 	.tag-empty {
 		margin: 0;
-		color: var(--sl-color-gray-2);
+		color: var(--sl-color-gray-3);
 	}
 
 	.tag-results {

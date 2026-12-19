@@ -8,10 +8,8 @@ tags:
   - proxy
 template: splash
 hero:
-  title: See what your proxy decided—<wbr>and why.
+  title: See what your proxy decided—<span>and why.</span>
   tagline: Freja is a local-first L4/L7 inspection proxy with deterministic policy traces, bounded inspection, typed hooks, and privacy-aware audit records.
-  image:
-    html: '<img src="/favicon.png" alt="" width="400" height="400" loading="eager" decoding="async">'
   actions:
     - text: Get started
       link: /guides/getting-started/
@@ -26,42 +24,43 @@ hero:
       variant: minimal
 ---
 
-<div class="landing-shell not-content">
-  <section class="landing-intro" aria-labelledby="landing-intro-title">
+import SectionLink from '../../components/SectionLink.astro';
+
+<section class="landing-intro not-content" aria-labelledby="landing-intro-title">
+  <div>
     <p class="landing-eyebrow">Interactive by default</p>
     <h2 id="landing-intro-title">Inspect local traffic without hiding the decision path.</h2>
-    <p>Start locally with the TUI, observe-only policy evaluation, and bounded interactive HTTP decisions. The standard headless profile disables hooks and enables enforcement. TLS interception, remote exposure, and payload capture remain explicit opt-ins.</p>
-  </section>
+  </div>
+  <p>Start locally with the TUI, observe-only policy evaluation, and bounded interactive HTTP decisions. The standard headless profile disables hooks and enables enforcement. TLS interception, remote exposure, and payload capture remain explicit opt-ins.</p>
+</section>
 
-  <div class="landing-principles" aria-label="Freja principles">
-    <section>
-      <span aria-hidden="true">01</span>
-      <h3>Explain every action</h3>
-      <p>Every policy decision carries its generation, matched rule, observed facts, and final action.</p>
-    </section>
-    <section>
-      <span aria-hidden="true">02</span>
-      <h3>Bound every resource</h3>
-      <p>Connections, body prefixes, channels, timeouts, paused flows, and certificate caches have explicit limits.</p>
-    </section>
-    <section>
-      <span aria-hidden="true">03</span>
-      <h3>Keep evidence local</h3>
-      <p>Audit records are redacted, hash chained, optionally signed, and replayable against a new policy.</p>
-    </section>
+<nav class="landing-links not-content" aria-label="Freja principles">
+  <SectionLink icon="trace" number="01" title="Explain every action" href="/guides/policy-and-inspection/">
+    Every policy decision carries its generation, matched rule, observed facts, and final action.
+  </SectionLink>
+  <SectionLink icon="limits" number="02" title="Bound every resource" href="/reference/configuration/#limits">
+    Connections, body prefixes, channels, timeouts, paused flows, and certificate caches have explicit limits.
+  </SectionLink>
+  <SectionLink icon="audit" number="03" title="Keep evidence local" href="/guides/audit-and-replay/">
+    Audit records are redacted, hash chained, optionally signed, and replayable against a new policy.
+  </SectionLink>
+</nav>
+
+<section class="landing-setup" aria-labelledby="landing-workflow-title">
+  <div class="not-content">
+    <p class="landing-eyebrow">First local request</p>
+    <h2 id="landing-workflow-title">Validate, run, inspect.</h2>
+    <p>Validate the built-in configuration, start Freja without arguments, then send one HTTP request through the loopback proxy.</p>
+    <a href="/guides/getting-started/">Run the quick start <span aria-hidden="true">→</span></a>
   </div>
 
-  <section class="landing-workflow" aria-labelledby="landing-workflow-title">
-    <div>
-      <p class="landing-eyebrow">First local request</p>
-      <h2 id="landing-workflow-title">Validate, run, inspect.</h2>
-      <p>Validate the built-in configuration, start Freja without arguments, then send one HTTP request through the loopback proxy.</p>
-      <a href="/guides/getting-started/">Run the quick start <span aria-hidden="true">→</span></a>
-    </div>
-    <pre aria-label="Freja quick start"><code>{`$ cargo build --release -p freja
-$ ./target/release/freja check-config
-configuration valid: 1 listener(s), policy generation 1
+  <div role="region" aria-label="Freja quick start">
+    ```sh frame="terminal" wrap
+    $ cargo build --release -p freja
+    $ ./target/release/freja check-config
+    configuration valid: 1 listener(s), policy generation 1
 
-$ ./target/release/freja`}</code></pre>
-  </section>
-</div>
+    $ ./target/release/freja
+    ```
+  </div>
+</section>

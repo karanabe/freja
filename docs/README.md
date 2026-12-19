@@ -1,7 +1,8 @@
 # Freja documentation site
 
 This directory contains the English and Japanese Freja documentation built
-with Astro Starlight. It includes responsive shared navigation, localized tag
+with Astro Starlight and the [Ridgeline template](https://github.com/karanabe/astro-theme-ridgeline/tree/3facc20).
+It includes responsive shared navigation, localized tag
 search, page metadata, themed Mermaid diagrams, KaTeX equations, and local
 system-font styling. Product behavior is documented from the Rust
 implementation, `examples/config/`, packaging files, and integration tests;
@@ -74,9 +75,12 @@ The table of contents includes H2 through H4 headings.
 `src/components/PrimaryNavigation.astro` owns the links reused by desktop and
 mobile layouts. `src/styles/site.css` owns the shared typography and content
 surfaces, while `src/styles/theme.css` derives the palette from
-`--project-accent-hue`. The Starlight header loads `src/assets/FrejaLogo.png`.
-Both localized landing-page heroes and the browser icon use
-`public/favicon.png`. Fonts remain local to the reader's operating system.
+`--project-accent-hue`. The header and browser icon use `public/freja-mark.png`,
+a small copy of the original winged shield in `public/favicon.png`.
+The landing pages and desktop sidebar share the satellite illustrations
+in `src/assets/orbit-*.webp`. Leave `hero.image` unset to display this background.
+`src/components/SectionLink.astro` renders the three illustrated links on each
+landing page. Fonts remain local to the reader's operating system.
 
 ## Adding a use case
 

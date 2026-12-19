@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/karanabe/freja/master/docs/src/assets/FrejaLogo.png" alt="Freja" width="520" />
+  <img src="https://raw.githubusercontent.com/karanabe/freja/master/docs/public/freja-mark.png" alt="" width="128" height="128" />
 </p>
 
 <h1 align="center">Freja</h1>

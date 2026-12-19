@@ -7,34 +7,3 @@ import PrimaryNavigation from './PrimaryNavigation.astro';
 	<Default><slot /></Default>
 	<div class="desktop-navigation"><PrimaryNavigation /></div>
 </div>
-
-<style>
-	.site-identity {
-		display: flex;
-		align-items: center;
-		gap: clamp(0.5rem, 1.5vw, 1rem);
-		min-width: 0;
-	}
-
-	.site-identity :global(.site-title) {
-		flex: 0 1 auto;
-		overflow: hidden;
-	}
-
-	.site-identity :global(.site-title span) {
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.desktop-navigation {
-		flex: none;
-		border-inline-start: 1px solid var(--sl-color-gray-5);
-		padding-inline-start: clamp(0.35rem, 1vw, 0.7rem);
-	}
-
-	@media (max-width: 49.999rem) {
-		.desktop-navigation {
-			display: none;
-		}
-	}
-</style>

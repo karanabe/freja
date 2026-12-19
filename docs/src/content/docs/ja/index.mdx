@@ -8,10 +8,8 @@ tags:
   - プロキシ
 template: splash
 hero:
-  title: プロキシが何を、<wbr>なぜ決めたかを見える形に。
+  title: プロキシが何を、<wbr>なぜ決めたかを<span>見える形に。</span>
   tagline: Frejaは、決定的なポリシートレース、上限付き検査、型付きHook、プライバシーを意識した監査を備えるローカルファーストのL4/L7検査プロキシです。
-  image:
-    html: '<img src="/favicon.png" alt="" width="400" height="400" loading="eager" decoding="async">'
   actions:
     - text: はじめる
       link: /ja/guides/getting-started/
@@ -26,42 +24,43 @@ hero:
       variant: minimal
 ---
 
-<div class="landing-shell not-content">
-  <section class="landing-intro" aria-labelledby="landing-intro-title">
-    <p class="landing-eyebrow">interactiveなデフォルト</p>
-    <h2 id="landing-intro-title">判断経路を隠さず、ローカル通信を検査する。</h2>
-    <p>localではTUI、observe-onlyのpolicy評価、上限付きinteractive HTTP decisionから始めます。標準headless profileはHookを無効にし、enforcementを有効にします。TLS interception、外部公開、payload captureは引き続き明示opt-inです。</p>
-  </section>
+import SectionLink from '../../../components/SectionLink.astro';
 
-  <div class="landing-principles" aria-label="Frejaの設計原則">
-    <section>
-      <span aria-hidden="true">01</span>
-      <h3>すべての動作を説明する</h3>
-      <p>ポリシー世代、一致ルール、観測した事実、最終動作を各Decisionに記録します。</p>
-    </section>
-    <section>
-      <span aria-hidden="true">02</span>
-      <h3>すべての資源に上限を設ける</h3>
-      <p>接続、body prefix、channel、timeout、pause flow、証明書cacheに明示的な上限があります。</p>
-    </section>
-    <section>
-      <span aria-hidden="true">03</span>
-      <h3>証跡をローカルに保つ</h3>
-      <p>監査レコードをredact・hash chain化し、必要なら署名して、新しいポリシーでreplayできます。</p>
-    </section>
+<section class="landing-intro not-content" aria-labelledby="landing-intro-title">
+  <div>
+    <p class="landing-eyebrow">interactiveなデフォルト</p>
+    <h2 id="landing-intro-title">判断経路を隠さず、<span>ローカル通信を検査する。</span></h2>
+  </div>
+  <p>localではTUI、observe-onlyのpolicy評価、上限付きinteractive HTTP decisionから始めます。標準headless profileはHookを無効にし、enforcementを有効にします。TLS interception、外部公開、payload captureは引き続き明示opt-inです。</p>
+</section>
+
+<nav class="landing-links not-content" aria-label="Frejaの設計原則">
+  <SectionLink icon="trace" number="01" title="すべての動作を説明する" href="/ja/guides/policy-and-inspection/">
+    ポリシー世代、一致ルール、観測した事実、最終動作を各Decisionに記録します。
+  </SectionLink>
+  <SectionLink icon="limits" number="02" title="すべての資源に上限を設ける" href="/ja/reference/configuration/#limits">
+    接続、body prefix、channel、timeout、pause flow、証明書cacheに明示的な上限があります。
+  </SectionLink>
+  <SectionLink icon="audit" number="03" title="証跡をローカルに保つ" href="/ja/guides/audit-and-replay/">
+    監査レコードをredact・hash chain化し、必要なら署名して、新しいポリシーでreplayできます。
+  </SectionLink>
+</nav>
+
+<section class="landing-setup" aria-labelledby="landing-workflow-title">
+  <div class="not-content">
+    <p class="landing-eyebrow">最初のローカルリクエスト</p>
+    <h2 id="landing-workflow-title">検証して、<span>起動して、</span><span>観測する。</span></h2>
+    <p>組み込み設定を検証し、引数なしでFrejaを起動して、loopback proxy経由でHTTPリクエストを1件送ります。</p>
+    <a href="/ja/guides/getting-started/">クイックスタートを実行する <span aria-hidden="true">→</span></a>
   </div>
 
-  <section class="landing-workflow" aria-labelledby="landing-workflow-title">
-    <div>
-      <p class="landing-eyebrow">最初のローカルリクエスト</p>
-      <h2 id="landing-workflow-title">検証して、起動して、観測する。</h2>
-      <p>組み込み設定を検証し、引数なしでFrejaを起動して、loopback proxy経由でHTTPリクエストを1件送ります。</p>
-      <a href="/ja/guides/getting-started/">クイックスタートを実行する <span aria-hidden="true">→</span></a>
-    </div>
-    <pre aria-label="Frejaのクイックスタート"><code>{`$ cargo build --release -p freja
-$ ./target/release/freja check-config
-configuration valid: 1 listener(s), policy generation 1
+  <div role="region" aria-label="Frejaのクイックスタート">
+    ```sh frame="terminal" wrap
+    $ cargo build --release -p freja
+    $ ./target/release/freja check-config
+    configuration valid: 1 listener(s), policy generation 1
 
-$ ./target/release/freja`}</code></pre>
-  </section>
-</div>
+    $ ./target/release/freja
+    ```
+  </div>
+</section>

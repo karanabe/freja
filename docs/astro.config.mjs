@@ -22,17 +22,10 @@ export default defineConfig({
 	},
 	integrations: [
 		starlight({
-			title: {
-				en: project.title,
-				ja: 'Freja',
-			},
+			title: project.title,
 			description: project.description,
-			logo: {
-				src: './src/assets/FrejaLogo.png',
-				alt: '',
-				replacesTitle: true,
-			},
-			favicon: '/favicon.png',
+			logo: { src: './public/freja-mark.png', alt: '' },
+			favicon: '/freja-mark.png',
 			locales: {
 				root: { label: 'English', lang: 'en' },
 				ja: { label: '日本語', lang: 'ja' },
