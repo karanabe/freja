@@ -186,3 +186,26 @@ async fn username_password_authentication_rejects_then_accepts_without_auditing_
     assert!(!serialized.contains("correct"));
     assert!(!serialized.contains("wrong"));
 }
+
+#[tokio::test]
+async fn command_and_address_type_rejections_have_distinct_wire_replies() {
+    let (address, shutdown, task, _audit) = start_server(None).await;
+    // BIND and UDP ASSOCIATE are unsupported commands. CONNECT with an
+    // unknown address type has a separate SOCKS5 rejection code.
+    for (header, rejection) in [([5, 2, 0, 1], 7), ([5, 3, 0, 1], 7), ([5, 1, 0, 0xff], 8)] {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&[5, 2, 2, 0]).await.unwrap();
+        let mut selection = [0; 2];
+        client.read_exact(&mut selection).await.unwrap();
+        assert_eq!(selection, [5, 0]);
+
+        client.write_all(&header).await.unwrap();
+        let mut reply = [0; 10];
+        timeout(Duration::from_secs(1), client.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, [5, rejection, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+    stop_server(shutdown, task).await;
+}

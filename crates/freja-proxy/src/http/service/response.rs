@@ -2,13 +2,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use freja_domain::{ProxyAuthentication, ResolvedTargetFacts};
 use http::{HeaderValue, Method, Response, StatusCode, header, response::Parts};
 use hyper::body::Incoming;
-use sha2::{Digest as _, Sha256};
 
 use super::{
     HttpExchange, ProxyBody, ProxyError,
     body::{normalize_no_content_headers, response_has_no_content},
     full, headers,
 };
+use crate::authentication::verify_credential;
 
 pub(super) enum ResponseError {
     Headers(headers::HeaderError),
@@ -111,27 +111,10 @@ pub(super) fn authenticate_proxy_request(
     if !scheme.eq_ignore_ascii_case("basic") || encoded.is_empty() {
         return false;
     }
-    let Ok(mut credential) = STANDARD.decode(encoded) else {
+    let Ok(credential) = STANDARD.decode(encoded) else {
         return false;
     };
-    let candidate = Sha256::digest(&credential);
-    credential.fill(0);
-    constant_time_equal(
-        candidate.as_slice(),
-        authentication.credential_hash().as_bytes(),
-    )
-}
-
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0_u8, |difference, (left, right)| {
-            difference | (left ^ right)
-        })
-        == 0
+    verify_credential(credential, authentication.credential_hash())
 }
 
 pub(super) fn proxy_authentication_required(

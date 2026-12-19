@@ -3,6 +3,7 @@
 
 //! Data-plane engines and isolated networking runtime adapters.
 
+mod authentication;
 mod destination;
 /// Concrete data-plane errors with preserved I/O and policy sources.
 pub mod error;

@@ -1,45 +1,46 @@
-use std::{error::Error, fmt, net::SocketAddr, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use freja_audit::{AuditEnvelope, AuditEvent, AuthenticationOutcome};
 use freja_domain::{Port, ProxyCredentialHash, SessionId, TargetHost};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
 
-use super::{
-    ADDRESS_TYPE_DOMAIN, ADDRESS_TYPE_IPV4, ADDRESS_TYPE_IPV6, AUTH_FAILURE, AUTH_NONE,
-    AUTH_SUCCESS, AUTH_UNACCEPTABLE, AUTH_USERNAME_PASSWORD, AUTH_VERSION, DataPlaneServices,
-    ProxyError, SOCKS_COMMAND_CONNECT, SOCKS_RESERVED, SOCKS_VERSION, audit_context,
-};
+use super::{DataPlaneServices, ProxyError, audit_context};
+use crate::authentication::verify_credential;
 
+const SOCKS_VERSION: u8 = 5;
+const AUTH_VERSION: u8 = 1;
+const AUTH_NONE: u8 = 0;
+const AUTH_USERNAME_PASSWORD: u8 = 2;
+const AUTH_UNACCEPTABLE: u8 = 0xff;
+const AUTH_SUCCESS: u8 = 0;
+const AUTH_FAILURE: u8 = 1;
+const SOCKS_COMMAND_CONNECT: u8 = 1;
+const SOCKS_RESERVED: u8 = 0;
+const ADDRESS_TYPE_IPV4: u8 = 1;
+const ADDRESS_TYPE_DOMAIN: u8 = 3;
+const ADDRESS_TYPE_IPV6: u8 = 4;
+
+/// Reply octets from the SOCKS5 CONNECT protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(super) enum SocksReply {
-    Succeeded,
-    GeneralFailure,
-    ConnectionNotAllowed,
-    HostUnreachable,
-    ConnectionRefused,
-    TtlExpired,
-    CommandNotSupported,
-    AddressTypeNotSupported,
-}
-
-impl SocksReply {
-    const fn code(self) -> u8 {
-        match self {
-            Self::Succeeded => 0,
-            Self::GeneralFailure => 1,
-            Self::ConnectionNotAllowed => 2,
-            Self::HostUnreachable => 4,
-            Self::ConnectionRefused => 5,
-            Self::TtlExpired => 6,
-            Self::CommandNotSupported => 7,
-            Self::AddressTypeNotSupported => 8,
-        }
-    }
+    Succeeded = 0,
+    GeneralFailure = 1,
+    ConnectionNotAllowed = 2,
+    HostUnreachable = 4,
+    ConnectionRefused = 5,
+    TtlExpired = 6,
+    CommandNotSupported = 7,
+    AddressTypeNotSupported = 8,
 }
 
 pub(super) async fn negotiate_authentication(
@@ -49,12 +50,11 @@ pub(super) async fn negotiate_authentication(
     session_id: SessionId,
     services: &DataPlaneServices,
 ) -> Result<(), ProxyError> {
-    let mut greeting = [0_u8; 2];
-    read_exact(client, &mut greeting, budget, "greeting").await?;
-    if greeting[0] != SOCKS_VERSION {
+    let [version, method_count] = read_field(client, budget, "greeting").await?;
+    if version != SOCKS_VERSION {
         return Err(ProxyError::Socks(SocksError::UnsupportedVersion));
     }
-    let mut methods = vec![0_u8; usize::from(greeting[1])];
+    let mut methods = vec![0_u8; usize::from(method_count)];
     read_exact(client, &mut methods, budget, "authentication methods").await?;
     let desired = if authentication.is_some() {
         AUTH_USERNAME_PASSWORD
@@ -119,29 +119,21 @@ async fn authenticate_username_password(
     expected: ProxyCredentialHash,
     budget: Duration,
 ) -> Result<bool, ProxyError> {
-    let mut header = [0_u8; 2];
-    read_exact(client, &mut header, budget, "authentication username").await?;
-    if header[0] != AUTH_VERSION || header[1] == 0 {
+    let [version, username_length] = read_field(client, budget, "authentication username").await?;
+    if version != AUTH_VERSION || username_length == 0 {
         return Ok(false);
     }
-    let mut credential = vec![0_u8; usize::from(header[1])];
+    let mut credential = vec![0_u8; usize::from(username_length)];
     read_exact(client, &mut credential, budget, "authentication username").await?;
-    let mut password_length = [0_u8; 1];
-    read_exact(
-        client,
-        &mut password_length,
-        budget,
-        "authentication password length",
-    )
-    .await?;
-    if password_length[0] == 0 {
+    let [password_length] = read_field(client, budget, "authentication password length").await?;
+    if password_length == 0 {
         credential.fill(0);
         return Ok(false);
     }
     credential.push(b':');
     let username_and_separator = credential.len();
     credential.resize(
-        username_and_separator.saturating_add(usize::from(password_length[0])),
+        username_and_separator.saturating_add(usize::from(password_length)),
         0,
     );
     read_exact(
@@ -151,37 +143,33 @@ async fn authenticate_username_password(
         "authentication password",
     )
     .await?;
-    let candidate = Sha256::digest(&credential);
-    credential.fill(0);
-    Ok(constant_time_equal(&candidate, expected.as_bytes()))
+    Ok(verify_credential(credential, expected))
 }
 
 pub(super) async fn read_request(
     client: &mut TcpStream,
     budget: Duration,
 ) -> Result<(TargetHost, Port), ProxyError> {
-    let mut header = [0_u8; 4];
-    read_exact(client, &mut header, budget, "request header").await?;
-    if header[0] != SOCKS_VERSION || header[2] != SOCKS_RESERVED {
+    let [version, command, reserved, address_type] =
+        read_field(client, budget, "request header").await?;
+    if version != SOCKS_VERSION || reserved != SOCKS_RESERVED {
         return Err(ProxyError::Socks(SocksError::MalformedRequest));
     }
-    if header[1] != SOCKS_COMMAND_CONNECT {
+    if command != SOCKS_COMMAND_CONNECT {
         send_reply(client, SocksReply::CommandNotSupported, None, budget).await?;
         return Err(ProxyError::Socks(SocksError::UnsupportedCommand));
     }
-    let host = match header[3] {
+    let host = match address_type {
         ADDRESS_TYPE_IPV4 => {
-            let mut octets = [0_u8; 4];
-            read_exact(client, &mut octets, budget, "IPv4 address").await?;
-            TargetHost::Ip(octets.into())
+            let octets = read_field(client, budget, "IPv4 address").await?;
+            TargetHost::Ip(Ipv4Addr::from_octets(octets).into())
         }
         ADDRESS_TYPE_DOMAIN => {
-            let mut length = [0_u8; 1];
-            read_exact(client, &mut length, budget, "domain length").await?;
-            if length[0] == 0 {
+            let [length] = read_field(client, budget, "domain length").await?;
+            if length == 0 {
                 return Err(ProxyError::Socks(SocksError::MalformedRequest));
             }
-            let mut name = vec![0_u8; usize::from(length[0])];
+            let mut name = vec![0_u8; usize::from(length)];
             read_exact(client, &mut name, budget, "domain").await?;
             let name = String::from_utf8(name)
                 .map_err(SocksError::InvalidDomainEncoding)
@@ -191,17 +179,15 @@ pub(super) async fn read_request(
                 .map_err(ProxyError::Socks)?
         }
         ADDRESS_TYPE_IPV6 => {
-            let mut octets = [0_u8; 16];
-            read_exact(client, &mut octets, budget, "IPv6 address").await?;
-            TargetHost::Ip(octets.into())
+            let octets = read_field(client, budget, "IPv6 address").await?;
+            TargetHost::Ip(Ipv6Addr::from_octets(octets).into())
         }
         _ => {
             send_reply(client, SocksReply::AddressTypeNotSupported, None, budget).await?;
             return Err(ProxyError::Socks(SocksError::UnsupportedAddressType));
         }
     };
-    let mut port = [0_u8; 2];
-    read_exact(client, &mut port, budget, "destination port").await?;
+    let port = read_field(client, budget, "destination port").await?;
     let port = Port::new(u16::from_be_bytes(port))
         .map_err(SocksError::InvalidTarget)
         .map_err(ProxyError::Socks)?;
@@ -214,8 +200,8 @@ pub(super) async fn send_reply(
     bound: Option<SocketAddr>,
     budget: Duration,
 ) -> Result<(), ProxyError> {
-    let bound = bound.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let mut response = vec![SOCKS_VERSION, status.code(), SOCKS_RESERVED];
+    let bound = bound.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    let mut response = vec![SOCKS_VERSION, status as u8, SOCKS_RESERVED];
     match bound {
         SocketAddr::V4(address) => {
             response.push(ADDRESS_TYPE_IPV4);
@@ -229,6 +215,17 @@ pub(super) async fn send_reply(
         }
     }
     write_all(client, &response, budget, "CONNECT reply").await
+}
+
+/// The field's destructuring pattern or destination type determines its wire width.
+async fn read_field<const N: usize>(
+    stream: &mut TcpStream,
+    budget: Duration,
+    stage: &'static str,
+) -> Result<[u8; N], ProxyError> {
+    let mut bytes = [0; N];
+    read_exact(stream, &mut bytes, budget, stage).await?;
+    Ok(bytes)
 }
 
 async fn read_exact(
@@ -255,18 +252,6 @@ async fn write_all(
         Ok(Err(source)) => Err(ProxyError::Socks(SocksError::Io { stage, source })),
         Err(_) => Err(ProxyError::Socks(SocksError::TimedOut { stage })),
     }
-}
-
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0_u8, |difference, (left, right)| {
-            difference | (left ^ right)
-        })
-        == 0
 }
 
 pub(super) const fn reply_for_proxy_error(error: &ProxyError) -> SocksReply {
