@@ -93,7 +93,8 @@ fn open_new_audit_segment(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        const OWNER_READ_WRITE: u32 = 0o600;
+        options.mode(OWNER_READ_WRITE);
     }
     options.open(path)
 }

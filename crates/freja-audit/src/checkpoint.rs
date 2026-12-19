@@ -238,12 +238,15 @@ where
 fn validate_checkpoint_key_permissions(path: &Path) -> Result<(), CheckpointKeyError> {
     use std::os::unix::fs::PermissionsExt;
 
+    const PERMISSION_BITS: u32 = 0o777;
+    const GROUP_AND_OTHER_BITS: u32 = 0o077;
+
     let metadata = fs::metadata(path).map_err(|source| CheckpointKeyError::Read {
         path: path.to_path_buf(),
         source,
     })?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
+    let mode = metadata.permissions().mode() & PERMISSION_BITS;
+    if mode & GROUP_AND_OTHER_BITS != 0 {
         return Err(CheckpointKeyError::InsecurePermissions {
             path: path.to_path_buf(),
             mode,
