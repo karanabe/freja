@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 
 use freja_audit::{AuditEnvelope, AuditEvent, FlowOutcome};
 use freja_domain::{HttpForwardListener, RuleId, SessionId};
@@ -16,7 +16,19 @@ use crate::{
     DataPlaneServices, ProxyError, ProxyLimits, ShutdownSignal, destination::audit_context,
 };
 
-const MINIMUM_HTTP1_READ_BUFFER_BYTES: usize = 8 * 1_024;
+const TASK_REGISTRATION_CAPACITY: usize = 1;
+
+/// Hyper's minimum buffer is independent of Freja's parsed header limit.
+/// Use the same transport bounds for explicit and intercepted HTTP/1.
+pub(super) fn http1_builder(limits: ProxyLimits) -> http1::Builder {
+    const MINIMUM_HTTP1_READ_BUFFER_BYTES: usize = 8 * 1_024;
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.read_timeout)
+        .max_buf_size(limits.header_bytes.max(MINIMUM_HTTP1_READ_BUFFER_BYTES));
+    builder
+}
 
 /// Bound pure-Tokio HTTP/1 explicit forward-proxy listener.
 pub struct HttpForwardServer {
@@ -165,8 +177,19 @@ async fn serve_connection(
         context.peer.to_string(),
         "http-forward".to_owned(),
     );
-    let (task_sender, task_receiver) = tokio::sync::mpsc::channel::<ConnectionTaskHandle>(1);
+    let (task_sender, task_receiver) = tokio::sync::mpsc::channel(TASK_REGISTRATION_CAPACITY);
     let tracker = tokio::spawn(track_connection_tasks(task_receiver));
+    let mut service = HttpService {
+        peer: context.peer,
+        session_id,
+        connect_port_rule: context.connect_port_rule,
+        connect_ports: context.specification,
+        services: context.services.clone(),
+        limits: context.limits,
+        shutdown: context.shutdown,
+        task_sender,
+        request_capture: None,
+    };
     let connection_result = if let Some(capture) = context.services.ui_capture_settings() {
         let (client, capture_handle) = RequestCaptureIo::new(
             client,
@@ -176,45 +199,10 @@ async fn serve_connection(
             capture.content_bytes(),
             capture.retained_rows_bound(),
         );
-        let service = HttpService::new(
-            context.peer,
-            session_id,
-            context.connect_port_rule,
-            context.specification,
-            context.services.clone(),
-            context.limits,
-            context.shutdown.clone(),
-            task_sender,
-            Some(capture_handle),
-        );
-        run_hyper_connection(
-            client,
-            service,
-            context.limits.header_bytes,
-            context.limits.read_timeout,
-            context.shutdown.clone(),
-        )
-        .await
+        service.request_capture = Some(capture_handle);
+        run_hyper_connection(client, service).await
     } else {
-        let service = HttpService::new(
-            context.peer,
-            session_id,
-            context.connect_port_rule,
-            context.specification,
-            context.services.clone(),
-            context.limits,
-            context.shutdown.clone(),
-            task_sender,
-            None,
-        );
-        run_hyper_connection(
-            client,
-            service,
-            context.limits.header_bytes,
-            context.limits.read_timeout,
-            context.shutdown.clone(),
-        )
-        .await
+        run_hyper_connection(client, service).await
     };
     let tracked_result = tracker.await.map_err(ProxyError::Join)?;
     let outcome = if connection_result.is_err() || tracked_result.is_err() {
@@ -241,22 +229,16 @@ async fn serve_connection(
 async fn run_hyper_connection<Stream>(
     client: Stream,
     service: HttpService,
-    header_bytes: usize,
-    read_timeout: Duration,
-    mut shutdown: ShutdownSignal,
 ) -> Result<(), ProxyError>
 where
     Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut shutdown = service.shutdown.clone();
+    let builder = http1_builder(service.limits);
     let hyper_service = service_fn(move |request| {
         let service = service.clone();
         async move { service.handle(request).await }
     });
-    let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(read_timeout)
-        .max_buf_size(header_bytes.max(MINIMUM_HTTP1_READ_BUFFER_BYTES));
     let connection = builder
         .serve_connection(TokioIo::new(client), hyper_service)
         .with_upgrades();

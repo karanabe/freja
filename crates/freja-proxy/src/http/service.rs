@@ -36,15 +36,15 @@ pub(super) type ConnectionTaskHandle = JoinHandle<Result<(), ProxyError>>;
 
 #[derive(Clone)]
 pub(super) struct HttpService {
-    peer: SocketAddr,
-    session_id: SessionId,
-    connect_port_rule: RuleId,
-    connect_ports: freja_domain::HttpForwardListener,
-    services: DataPlaneServices,
-    limits: ProxyLimits,
-    shutdown: ShutdownSignal,
-    task_sender: mpsc::Sender<ConnectionTaskHandle>,
-    request_capture: Option<RequestCaptureHandle>,
+    pub(super) peer: SocketAddr,
+    pub(super) session_id: SessionId,
+    pub(super) connect_port_rule: RuleId,
+    pub(super) connect_ports: freja_domain::HttpForwardListener,
+    pub(super) services: DataPlaneServices,
+    pub(super) limits: ProxyLimits,
+    pub(super) shutdown: ShutdownSignal,
+    pub(super) task_sender: mpsc::Sender<ConnectionTaskHandle>,
+    pub(super) request_capture: Option<RequestCaptureHandle>,
 }
 
 /// One HTTP transaction, independent of the listener and the upstream transport.
@@ -58,31 +58,6 @@ struct HttpExchange<'a> {
 }
 
 impl HttpService {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        peer: SocketAddr,
-        session_id: SessionId,
-        connect_port_rule: RuleId,
-        connect_ports: freja_domain::HttpForwardListener,
-        services: DataPlaneServices,
-        limits: ProxyLimits,
-        shutdown: ShutdownSignal,
-        task_sender: mpsc::Sender<ConnectionTaskHandle>,
-        request_capture: Option<RequestCaptureHandle>,
-    ) -> Self {
-        Self {
-            peer,
-            session_id,
-            connect_port_rule,
-            connect_ports,
-            services,
-            limits,
-            shutdown,
-            task_sender,
-            request_capture,
-        }
-    }
-
     fn exchange(&self) -> HttpExchange<'_> {
         HttpExchange::new(
             &self.services,

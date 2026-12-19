@@ -1,4 +1,3 @@
-use super::connect::tunnel_error_outcome;
 use std::{
     net::SocketAddr,
     pin::Pin,
@@ -26,12 +25,11 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-const MINIMUM_HTTP1_READ_BUFFER_BYTES: usize = 8 * 1_024;
-
 use super::{
     DataPlaneServices, HttpService, ProxyBody, ProxyError, RelayStats, ShutdownSignal,
-    TargetAuthority, audit_context,
+    TargetAuthority, audit_context, connect::tunnel_error_outcome,
 };
+use crate::http::server::http1_builder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InterceptedProtocol {
@@ -380,11 +378,7 @@ where
                 .await
         }
     });
-    let mut builder = hyper::server::conn::http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(limits.read_timeout)
-        .max_buf_size(limits.header_bytes.max(MINIMUM_HTTP1_READ_BUFFER_BYTES));
+    let builder = http1_builder(limits);
     let downstream_connection = builder.serve_connection(TokioIo::new(downstream), request_service);
     tokio::pin!(downstream_connection);
     tokio::pin!(upstream_connection);
