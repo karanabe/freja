@@ -1,7 +1,7 @@
 # Freja documentation site
 
 This directory contains the English and Japanese Freja documentation built
-with Astro Starlight and the [Ridgeline template](https://github.com/karanabe/astro-theme-ridgeline/tree/3facc20).
+with Astro Starlight and the [Ridgeline template](https://github.com/karanabe/astro-theme-ridgeline/tree/60324aa2c02b3af3678032de045c455f1ae221e3).
 It includes responsive shared navigation, localized tag
 search, page metadata, themed Mermaid diagrams, KaTeX equations, and local
 system-font styling. Product behavior is documented from the Rust
@@ -28,8 +28,8 @@ The development server runs in background mode. Manage it with:
 | `pnpm dev:status` | Show server status |
 | `pnpm dev:logs` | Read server logs |
 | `pnpm dev:stop` | Stop the server |
-| `pnpm build` | Build the static site and search indexes |
-| `pnpm check` | Check locale parity, build, and validate generated links |
+| `pnpm build` | Build the static site, search indexes, `robots.txt`, and bilingual sitemap |
+| `pnpm check` | Check locale parity, build, and validate generated links and sitemaps |
 | `pnpm preview` | Preview `dist/` |
 
 ## Content structure
@@ -139,6 +139,17 @@ built local site, plus the new sidebar, home entry, previous/next and locale
 switcher at desktop/mobile widths. Compare pre-move content to confirm that
 steps, code blocks, figures, contracts and cleanup guards survived the split.
 
-Production hosting is intentionally not encoded in this directory. Add Astro's
-`site` (and `base` when needed) only when the deployment hostname and path are
-known, so canonical URLs and asset paths do not advertise a placeholder.
+The sitemap test runs two builds in a temporary copy of the site. It checks
+publication changes and date removal without putting test URLs in `dist/`.
+
+## Publishing
+
+Run `pnpm build` and deploy `dist/` at the domain root. The `project.site`
+setting in `astro.config.mjs` sets the public origin to
+`https://freja.foundation2.dev` for canonical URLs, `robots.txt`, and sitemaps.
+
+Check that `robots.txt` points to `/sitemap-index.xml` on that origin. The
+listed sitemaps link English and Japanese pages with `hreflang`. Set each
+translation's `updatedAt` to the date of its last significant change. The
+sitemap uses the UTC date (`YYYY-MM-DD`) for `<lastmod>` and omits it when
+`updatedAt` is missing or empty.

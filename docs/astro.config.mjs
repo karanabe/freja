@@ -5,15 +5,23 @@ import starlight from '@astrojs/starlight';
 import rehypeKatex from 'rehype-katex';
 import remarkMath from 'remark-math';
 import rehypeMermaid from './src/plugins/rehype-mermaid.mjs';
+import sitemap from './src/plugins/sitemap.mjs';
 
 const project = {
 	title: 'Freja',
 	description: 'Operate and extend the local-first, explainable L4/L7 inspection proxy.',
 	repository: 'https://github.com/karanabe/freja',
+	site: 'https://freja.foundation2.dev',
+};
+
+const locales = {
+	root: { label: 'English', lang: 'en' },
+	ja: { label: '日本語', lang: 'ja' },
 };
 
 // https://astro.build/config
 export default defineConfig({
+	site: project.site,
 	markdown: {
 		processor: unified({
 			remarkPlugins: [remarkMath],
@@ -21,15 +29,13 @@ export default defineConfig({
 		}),
 	},
 	integrations: [
+		sitemap(locales),
 		starlight({
 			title: project.title,
 			description: project.description,
 			logo: { src: './public/freja-mark.png', alt: '' },
 			favicon: '/freja-mark.png',
-			locales: {
-				root: { label: 'English', lang: 'en' },
-				ja: { label: '日本語', lang: 'ja' },
-			},
+			locales,
 			social: [{ icon: 'github', label: 'GitHub', href: project.repository }],
 			editLink: {
 				baseUrl: `${project.repository}/edit/master/`,

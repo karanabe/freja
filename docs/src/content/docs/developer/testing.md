@@ -226,6 +226,13 @@ pnpm check
 Update both locale paths in one change. Treat code, sample configuration,
 packaging, and integration tests as authoritative when a page disagrees.
 
+`pnpm check` builds a temporary copy to test sitemap links, translation dates,
+and draft exclusion. For publication, run `pnpm build` from `docs/`. Verify
+that `dist/robots.txt` points to `https://freja.foundation2.dev/sitemap-index.xml`
+using the origin in `astro.config.mjs`. Check both languages in the
+listed sitemaps. Each page's `<lastmod>` uses the UTC date of its own
+`updatedAt` and is omitted when that field is empty or missing.
+
 ## Rule inspection lab
 
 Use synthetic traffic with `examples/config/tui/freja.rules.toml`. It selects

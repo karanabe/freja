@@ -142,6 +142,11 @@ pnpm check
 
 日英の同じパスを一緒に更新します。実装、設定例、配布用ファイル、結合テストと記述が一致するか確認します。
 
+`pnpm check` はサイトの一時コピーをビルドし、サイトマップのリンク、各言語の更新日、下書きの除外を検証します。
+公開時は `docs/` で `pnpm build` を実行します。公開先は `astro.config.mjs` で設定しています。
+`dist/robots.txt` が `https://freja.foundation2.dev/sitemap-index.xml` を指し、そこに記載されたサイトマップに英語と日本語のページが含まれることを確認します。
+各ページの `<lastmod>` には、その言語の `updatedAt` を UTC の日付で出力します。未指定または空欄の場合は省略します。
+
 <a id="rule-inspection-lab"></a>
 
 ## ルール表示を検証する
