@@ -144,7 +144,21 @@ publication changes and date removal without putting test URLs in `dist/`.
 
 ## Publishing
 
-Run `pnpm build` and deploy `dist/` at the domain root. The `project.site`
+[`wrangler.jsonc`](wrangler.jsonc) configures the `freja-docs` Worker to serve
+`dist/` as static assets and return `404.html` for missing pages.
+Run these commands from `docs/` to build and validate the deployment locally.
+
+```sh
+pnpm build
+pnpm dlx wrangler@4 deploy --dry-run
+```
+
+To publish, run `pnpm dlx wrangler@4 deploy` with Cloudflare credentials.
+In [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/),
+set the root directory to `docs/`, the build command to `pnpm build`, and the
+deploy command to `pnpm dlx wrangler@4 deploy`.
+
+Configure the custom domain separately in Cloudflare. The `project.site`
 setting in `astro.config.mjs` sets the public origin to
 `https://freja.foundation2.dev` for canonical URLs, `robots.txt`, and sitemaps.
 
