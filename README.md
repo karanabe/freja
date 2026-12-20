@@ -1,8 +1,10 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/karanabe/freja/master/docs/public/freja-mark.png" alt="" width="128" height="128" />
-</p>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/karanabe/freja/master/docs/src/assets/FrejaLogoDark.png" />
+    <img src="https://raw.githubusercontent.com/karanabe/freja/master/docs/src/assets/FrejaLogo.png" alt="Freja" width="520" />
+  </picture>
+</h1>
 
-<h1 align="center">Freja</h1>
 <p align="center">A local-first, explainable L4/L7 inspection proxy written in Rust.</p>
 
 Freja gives you a local traffic monitor with explainable policy decisions,
