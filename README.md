@@ -57,17 +57,17 @@ freja run --config ./freja.toml
 
 Validate a configuration before opening its listeners. Remote exposure, TLS
 interception, and payload capture are explicit opt-ins; review their safety
-requirements in the documentation before enabling them.
+requirements in the [documentation](https://freja.foundation2.dev/) before enabling them.
 
 ## Documentation
 
-- [Getting started](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/guides/getting-started.md)
-- [Use cases](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/use-cases/index.md)
-- [Configuration reference](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/reference/configuration.md)
-  and [CLI reference](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/reference/cli.md)
-- [Architecture](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/developer/architecture.md),
-  [threat model](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/developer/threat-model.md), and
-  [testing](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/developer/testing.md)
+- [Getting started](https://freja.foundation2.dev/guides/getting-started/)
+- [Use cases](https://freja.foundation2.dev/use-cases/)
+- [Configuration reference](https://freja.foundation2.dev/reference/configuration/)
+  and [CLI reference](https://freja.foundation2.dev/reference/cli/)
+- [Architecture](https://freja.foundation2.dev/developer/architecture/),
+  [threat model](https://freja.foundation2.dev/developer/threat-model/), and
+  [testing](https://freja.foundation2.dev/developer/testing/)
 - [Release history](https://github.com/karanabe/freja/blob/master/CHANGELOG.md)
 - [Documentation site workflow](https://github.com/karanabe/freja/blob/master/docs/README.md)
 

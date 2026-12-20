@@ -5,7 +5,7 @@ bounded HTTP repeat data-plane engines. Enable the `pingora-adapter` feature for
 the optional Pingora `ServerApp` adapter.
 
 See the [API documentation](https://docs.rs/freja-proxy) and the
-[engine boundary](https://github.com/karanabe/freja/blob/master/docs/src/content/docs/developer/adr/0001-engine-boundary.md).
+[engine boundary](https://freja.foundation2.dev/developer/adr/0001-engine-boundary/).
 
 ### License
 
